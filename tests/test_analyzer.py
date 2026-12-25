@@ -171,6 +171,13 @@ def test_analyze_unit_skips_disabled_stages_and_encodes_thumb(tmp_path: Path, ma
     assert res_req.face.count == 1
 
     # Worker initializer caps OpenCV threads cleanly
-    _init_worker_process()
-    assert cv2.getNumThreads() == 1
+    import os
+    import sys
+
+    with patch.object(cv2, "setNumThreads", wraps=cv2.setNumThreads) as m_threads:
+        _init_worker_process()
+    m_threads.assert_called_once_with(1)
+    assert os.environ["OMP_NUM_THREADS"] == "1"
+    if sys.platform != "darwin":
+        assert cv2.getNumThreads() == 1
 
