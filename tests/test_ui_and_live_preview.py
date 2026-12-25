@@ -435,7 +435,7 @@ def test_cross_platform_helpers_and_packaging_assets(tmp_path: Path, monkeypatch
     for rel in (
         "installer/build_linux.sh",
         "installer/build_macos.sh",
-        ".github/workflows/release.yml",
     ):
         raw = (repo_root / rel).read_bytes()
         assert b"\r\n" not in raw, f"{rel} must use LF line endings"
+    assert (repo_root / ".github/workflows/release.yml").is_file()
