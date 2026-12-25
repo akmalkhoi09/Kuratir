@@ -153,7 +153,7 @@ class PreviewWindow(ctk.CTkToplevel):
 
         self._build_ui()
         self._bind_shortcuts()
-        self.bind("<Configure>", self._on_window_configure)
+        self.bind("<Configure>", self._on_window_configure, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         self.switch_category(initial_category, keep_index=initial_index)

@@ -21,15 +21,15 @@ from sortir_foto.theme import (
 
 def test_theme_responsive_and_thumbnail_helpers():
     assert is_wide_layout(640) is False
-    assert is_wide_layout(959) is False
-    assert is_wide_layout(960) is True
+    assert is_wide_layout(859) is False
+    assert is_wide_layout(860) is True
     assert is_wide_layout(1440) is True
 
     assert criteria_column_count(380) == 2
     assert criteria_column_count(459) == 2
     assert criteria_column_count(460) == 3
 
-    assert gallery_grid_dims(900) == (4, 8)
+    assert gallery_grid_dims(900) == (3, 6)
     assert gallery_grid_dims(600) == (3, 6)
     assert gallery_grid_dims(380) == (2, 4)
 
@@ -123,11 +123,15 @@ def test_gui_smoke_responsive_live_preview_and_preview_window(
         app.withdraw()
         app.update_idletasks()
 
-        # Responsive layout transitions (fullscreen wide <-> compact)
-        app._apply_responsive_layout(1440)
+        # Responsive layout transitions (fullscreen wide <-> half-screen <-> compact)
+        app._apply_responsive_layout(1920)
         assert app._is_wide is True
         assert app._criteria_cols == 2
-        assert app._gallery_cols == 4
+        assert app._gallery_cols == 3
+
+        app._apply_responsive_layout(960)
+        assert app._is_wide is True
+        assert app._gallery_cols == 3
 
         app._apply_responsive_layout(680)
         assert app._is_wide is False
@@ -138,10 +142,32 @@ def test_gui_smoke_responsive_live_preview_and_preview_window(
         app._sync_existing_output_counts()
         assert "Bagus 50%" in app._dist_label.cget("text")
         deadline = time.perf_counter() + 3.0
-        while not app._gallery_images and time.perf_counter() < deadline:
+        while not app._gallery_loaded_indices and time.perf_counter() < deadline:
             app.update()
             time.sleep(0.02)
-        assert len(app._gallery_images) >= 1
+        assert len(app._gallery_loaded_indices) >= 1
+
+        # Regression: resizing across breakpoints must NOT rescan disk or re-decode cached thumbnails
+        orig_list_units = app_mod.list_category_units
+        orig_load_preview = app_mod.load_preview
+
+        def fail_rescan(*_args, **_kwargs):
+            raise AssertionError("list_category_units must not be called on window resize")
+
+        def fail_redecode(*_args, **_kwargs):
+            raise AssertionError("load_preview must not be called for cached gallery tiles on resize")
+
+        app_mod.list_category_units = fail_rescan
+        app_mod.load_preview = fail_redecode
+        try:
+            for w in (1920, 1160, 960, 680, 1920):
+                app._apply_responsive_layout(w)
+            assert len(app._gallery_loaded_indices) >= 1
+            assert app._gallery_cols == 3
+        finally:
+            app_mod.list_category_units = orig_list_units
+            app_mod.load_preview = orig_load_preview
+
         app._on_gallery_cat_change("Ragu")
         assert app._gallery_category == "ragu"
         app._on_gallery_cat_change("Bagus")

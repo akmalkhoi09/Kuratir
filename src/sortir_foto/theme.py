@@ -87,13 +87,13 @@ PREVIEW_CAT_BTN: dict[Category, dict[str, str]] = {
 }
 
 # Responsive breakpoints
-WIDE_BREAKPOINT: int = 960
-LEFT_RAIL_WIDTH: int = 440
+WIDE_BREAKPOINT: int = 860
+LEFT_RAIL_WIDTH: int = 420
 SIDEBAR_AUTO_COLLAPSE_WIDTH: int = 860
 THUMB_MAX_W: int = 244
 THUMB_MAX_H: int = 166
-GALLERY_THUMB_MAX_W: int = 180
-GALLERY_THUMB_MAX_H: int = 118
+GALLERY_THUMB_MAX_W: int = 196
+GALLERY_THUMB_MAX_H: int = 128
 
 
 def is_wide_layout(width: int) -> bool:
@@ -105,12 +105,7 @@ def criteria_column_count(container_width: int) -> int:
 
 
 def gallery_grid_dims(stage_width: int, stage_height: int = 400) -> tuple[int, int]:
-    sw = int(stage_width)
-    if sw >= 760:
-        return 4, 8
-    if sw >= 520:
-        return 3, 6
-    return 2, 4
+    return (3, 6) if int(stage_width) >= 420 else (2, 4)
 
 
 def compute_category_shares(counts: dict[str, int]) -> dict[Category, float]:

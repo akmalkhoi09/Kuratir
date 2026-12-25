@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
@@ -14,7 +15,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 import cv2
-from PIL import Image
+from PIL import Image, ImageTk
 
 from sortir_foto import __version__
 from sortir_foto.config import (
@@ -95,30 +96,6 @@ _OUTPUT_CUSTOM_LABEL = "Folder Tujuan Lain"
 _THUMB_MIN_INTERVAL_SEC = 0.14
 
 
-class _ExpandingScrollableFrame(ctk.CTkScrollableFrame):
-    """Vertical scrollable frame whose inner body fills the viewport height when taller than content."""
-
-    def __init__(self, master: object, **kwargs: object) -> None:
-        self._last_fit_dims: tuple[int, int] = (0, 0)
-        super().__init__(master, **kwargs)  # type: ignore[arg-type]
-
-    def _fit_frame_dimensions_to_canvas(self, event: object) -> None:
-        if self._orientation == "horizontal":
-            self._parent_canvas.itemconfigure(
-                self._create_window_id, height=self._parent_canvas.winfo_height()
-            )
-            return
-        canvas_w = self._parent_canvas.winfo_width()
-        canvas_h = self._parent_canvas.winfo_height()
-        target_h = max(self.winfo_reqheight(), canvas_h)
-        dims = (canvas_w, target_h)
-        if dims != self._last_fit_dims and canvas_w > 0 and target_h > 0:
-            self._last_fit_dims = dims
-            self._parent_canvas.itemconfigure(
-                self._create_window_id, width=canvas_w, height=target_h
-            )
-
-
 def _ensure_tk_env() -> None:
     if getattr(sys, "frozen", False):
         return
@@ -145,9 +122,14 @@ class SortirFotoApp(ctk.CTk):
 
         self.title(f"Kuratir v{__version__} - Sortir Foto")
         self.geometry("1160x740")
-        self.minsize(640, 520)
+        self.minsize(860, 600)
         self.configure(fg_color=BG_APP)
         apply_window_icon(self)
+
+        # Theme registry for lightweight native tk widgets (avoids 50+ nested CTkCanvas HWNDs)
+        self._tk_themed: list[tuple[tk.Widget, dict[str, tuple[str, str]]]] = []
+        self._gallery_tile_refs: list[tuple[tk.Frame, tk.Label, tk.Label]] = []
+        self._gallery_empty_refs: list[tuple[tk.Widget, dict[str, tuple[str, str]]]] = []
 
         self._queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._cancel_event = threading.Event()
@@ -158,18 +140,21 @@ class SortirFotoApp(ctk.CTk):
         self._last_thumb_dispatch: float = 0.0
         self._pending_thumb: tuple[Path, str] | None = None
         self._thumb_flush_after_id: str | None = None
-        self._scan_ctk_image: ctk.CTkImage | None = None
+        self._scan_ctk_image: ImageTk.PhotoImage | None = None
         self._has_scan_preview: bool = False
         self._last_preview_source: Path | None = None
 
         # Quick gallery contact-sheet state
         self._gallery_category: Category = "bagus"
         self._gallery_session: int = 0
-        self._gallery_cols: int = 4
-        self._gallery_max_items: int = 8
-        self._gallery_images: list[ctk.CTkImage] = []
-        self._gallery_tiles: dict[int, ctk.CTkLabel] = {}
+        self._gallery_cols: int = 3
+        self._gallery_max_items: int = 6
+        self._gallery_thumb_cache: OrderedDict[Path, ImageTk.PhotoImage] = OrderedDict()
+        self._gallery_max_cache: int = 32
+        self._gallery_tiles: dict[int, tk.Label] = {}
+        self._gallery_tile_frames: list[tk.Frame] = []
         self._gallery_units: list[PhotoUnit] = []
+        self._gallery_loaded_indices: set[int] = set()
         self._last_counts: dict[str, int] = {"bagus": 0, "ragu": 0, "kurang": 0}
 
         self._phase_started_at: float = 0.0
@@ -178,6 +163,9 @@ class SortirFotoApp(ctk.CTk):
         self._last_detected_dir: Path | None = None
         self._detect_after_id: str | None = None
         self._resize_after_id: str | None = None
+        self._last_layout_width: int = 0
+        self._last_sens_wrap: int = 0
+        self._last_phase_wrap: int = 0
         self._is_wide: bool | None = None
         self._criteria_cols: int | None = None
         self._log_visible: bool = True
@@ -185,7 +173,7 @@ class SortirFotoApp(ctk.CTk):
         self._closed: bool = False
         self._preview_win: PreviewWindow | None = None
         self._result_cards: dict[Category, dict[str, object]] = {}
-        self._brand_icon: ctk.CTkImage | None = None
+        self._brand_icon: ImageTk.PhotoImage | None = None
 
         self._build_ui()
         self._bind_folder_watchers()
@@ -193,87 +181,134 @@ class SortirFotoApp(ctk.CTk):
         self._refresh_undo_button()
         self._apply_responsive_layout(1160)
 
-        self.bind("<Configure>", self._on_window_configure)
+        self.bind("<Configure>", self._on_window_configure, add="+")
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         # Re-apply after CTk's delayed default icon call (after(200, ...))
         self.after(250, lambda: None if self._closed else apply_window_icon(self))
         self.after(100, self._poll_queue)
 
-    def _card(self, parent: ctk.CTkBaseClass) -> ctk.CTkFrame:
+    def _mode_color(self, pair: tuple[str, str]) -> str:
+        return pair[0] if self._appearance_mode == "Light" else pair[1]
+
+    def _tk_theme(self, widget: tk.Widget, **pairs: tuple[str, str]) -> tk.Widget:
+        self._tk_themed.append((widget, pairs))
+        cfg = {k: self._mode_color(v) for k, v in pairs.items()}
+        widget.configure(**cfg)
+        return widget
+
+    def _apply_tk_theme(self) -> None:
+        for widget, pairs in self._tk_themed:
+            if widget.winfo_exists():
+                widget.configure(**{k: self._mode_color(v) for k, v in pairs.items()})
+        for widget, pairs in self._gallery_empty_refs:
+            if widget.winfo_exists():
+                widget.configure(**{k: self._mode_color(v) for k, v in pairs.items()})
+        tile_bg = self._mode_color(BG_SUBTLE)
+        tile_border = self._mode_color(BORDER_SUBTLE)
+        tile_fg = self._mode_color(TEXT_SECONDARY)
+        for tile, matte_lbl, name_lbl in self._gallery_tile_refs:
+            if tile.winfo_exists():
+                tile.configure(bg=tile_bg, highlightbackground=tile_border, highlightcolor=tile_border)
+                name_lbl.configure(bg=tile_bg, fg=tile_fg)
+                matte_lbl.configure(fg=self._mode_color(TEXT_MUTED))
+        self._apply_result_card_colors()
+        self._redraw_distribution_bar()
+
+    def _tk_frame(self, parent: tk.Misc, bg_pair: tuple[str, str]) -> tk.Frame:
+        fr = tk.Frame(parent, bd=0, highlightthickness=0)
+        self._tk_theme(fr, bg=bg_pair)
+        return fr
+
+    def _tk_label(
+        self,
+        parent: tk.Misc,
+        text: str,
+        font: tuple[object, ...],
+        fg_pair: tuple[str, str],
+        bg_pair: tuple[str, str] = BG_CARD,
+        **kwargs: object,
+    ) -> tk.Label:
+        lbl = tk.Label(parent, text=text, font=font, bd=0, padx=0, pady=0, **kwargs)  # type: ignore[arg-type]
+        self._tk_theme(lbl, fg=fg_pair, bg=bg_pair)
+        return lbl
+
+    def _card(self, parent: tk.Misc) -> ctk.CTkFrame:
         return ctk.CTkFrame(
             parent,
             fg_color=BG_CARD,
+            bg_color=BG_APP,
             border_width=1,
             border_color=BORDER_SUBTLE,
             corner_radius=10,
         )
 
-    def _section_title(self, parent: ctk.CTkBaseClass, text: str) -> ctk.CTkLabel:
-        return ctk.CTkLabel(
+    def _section_title(self, parent: tk.Misc, text: str) -> tk.Label:
+        return self._tk_label(
             parent,
             text=text,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            font=("Segoe UI", 11, "bold"),
+            fg_pair=TEXT_PRIMARY,
+            bg_pair=BG_CARD,
             anchor="w",
         )
-
-    def _mode_color(self, pair: tuple[str, str]) -> str:
-        return pair[0] if self._appearance_mode == "Light" else pair[1]
 
     def _build_ui(self) -> None:
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
-        # Fixed header bar
-        header = ctk.CTkFrame(
-            self,
-            fg_color=BG_CARD,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            corner_radius=0,
-        )
+        # Fixed header bar (native tk.Frame avoids CTkCanvas redraw overhead)
+        header = self._tk_frame(self, BG_CARD)
         header.grid(row=0, column=0, sticky="ew")
         header.grid_columnconfigure(0, weight=1)
 
-        title_col = ctk.CTkFrame(header, fg_color="transparent")
+        header_border = self._tk_frame(header, BORDER_SUBTLE)
+        header_border.configure(height=1)
+        header_border.grid(row=1, column=0, columnspan=2, sticky="ew")
+
+        title_col = self._tk_frame(header, BG_CARD)
         title_col.grid(row=0, column=0, padx=20, pady=12, sticky="w")
 
         icon_path = resource_path("assets/kuratir_icon.png")
         if icon_path.is_file():
             try:
                 with Image.open(icon_path) as raw_icon:
-                    icon_img = raw_icon.convert("RGBA")
-                self._brand_icon = ctk.CTkImage(light_image=icon_img, dark_image=icon_img, size=(36, 36))
-                ctk.CTkLabel(title_col, image=self._brand_icon, text="").pack(side="left", padx=(0, 12))
+                    icon_img = raw_icon.convert("RGBA").resize((36, 36), Image.Resampling.LANCZOS)
+                self._brand_icon = ImageTk.PhotoImage(icon_img)
+                icon_lbl = tk.Label(title_col, image=self._brand_icon, bd=0, padx=0, pady=0)
+                self._tk_theme(icon_lbl, bg=BG_CARD)
+                icon_lbl.pack(side="left", padx=(0, 12))
             except Exception:
                 self._brand_icon = None
 
-        text_col = ctk.CTkFrame(title_col, fg_color="transparent")
+        text_col = self._tk_frame(title_col, BG_CARD)
         text_col.pack(side="left")
 
-        title_row = ctk.CTkFrame(text_col, fg_color="transparent")
+        title_row = self._tk_frame(text_col, BG_CARD)
         title_row.pack(anchor="w")
 
-        ctk.CTkLabel(
+        self._tk_label(
             title_row,
             text="Kuratir",
-            font=ctk.CTkFont(family="Segoe UI", size=20, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            font=("Segoe UI", 16, "bold"),
+            fg_pair=TEXT_PRIMARY,
+            bg_pair=BG_CARD,
         ).pack(side="left")
 
-        self.version_label = ctk.CTkLabel(
+        self.version_label = self._tk_label(
             title_row,
             text=f"v{__version__}",
-            font=ctk.CTkFont(family="Consolas", size=11),
-            text_color=TEXT_MUTED,
+            font=("Consolas", 9),
+            fg_pair=TEXT_MUTED,
+            bg_pair=BG_CARD,
         )
         self.version_label.pack(side="left", padx=(8, 0), pady=(4, 0))
 
-        ctk.CTkLabel(
+        self._tk_label(
             text_col,
             text="Sortir foto RAW dan JPG",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            text_color=TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+            fg_pair=TEXT_SECONDARY,
+            bg_pair=BG_CARD,
         ).pack(anchor="w", pady=(1, 0))
 
         self.theme_var = ctk.StringVar(value=self._appearance_mode)
@@ -285,6 +320,7 @@ class SortirFotoApp(ctk.CTk):
             height=32,
             corner_radius=8,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             unselected_color=BG_CONTROL,
             unselected_hover_color=BG_CONTROL_HOVER,
             selected_color=SEG_SELECTED,
@@ -294,29 +330,23 @@ class SortirFotoApp(ctk.CTk):
         )
         self.theme_seg.grid(row=0, column=1, padx=20, pady=12, sticky="e")
 
-        # Expanding scrollable body fills fullscreen vertically & scrolls cleanly when compact
-        self._body = _ExpandingScrollableFrame(
-            self,
-            fg_color="transparent",
-            corner_radius=0,
-            scrollbar_button_color=BG_CONTROL_HOVER,
-            scrollbar_button_hover_color=BORDER_STRONG,
-        )
-        self._body.grid(row=1, column=0, sticky="nsew", padx=0, pady=0)
+        # Pure native body container: zero nested Canvas HWNDs during Maximize/Restore
+        self._body = self._tk_frame(self, BG_APP)
+        self._body.grid(row=1, column=0, sticky="nsew")
         self._body.grid_columnconfigure(0, weight=1)
 
-        self._left_col = ctk.CTkFrame(self._body, fg_color="transparent")
+        self._left_col = self._tk_frame(self._body, BG_APP)
         self._left_col.grid_columnconfigure(0, weight=1)
         self._left_col.grid_rowconfigure(3, weight=1)
 
-        self._right_col = ctk.CTkFrame(self._body, fg_color="transparent")
+        self._right_col = self._tk_frame(self._body, BG_APP)
         self._right_col.grid_columnconfigure(0, weight=1)
         self._right_col.grid_rowconfigure(1, weight=1)
 
         self._build_left_column(self._left_col)
         self._build_right_column(self._right_col)
 
-    def _build_left_column(self, parent: ctk.CTkFrame) -> None:
+    def _build_left_column(self, parent: tk.Frame) -> None:
         # Card 1: Source & Output
         folder_frame = self._card(parent)
         folder_frame.grid(row=0, column=0, pady=(4, 8), sticky="ew")
@@ -326,11 +356,12 @@ class SortirFotoApp(ctk.CTk):
             row=0, column=0, columnspan=2, padx=16, pady=(14, 8), sticky="w"
         )
 
-        ctk.CTkLabel(
+        self._tk_label(
             folder_frame,
             text="Folder Foto",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            fg_pair=TEXT_PRIMARY,
+            bg_pair=BG_CARD,
         ).grid(row=1, column=0, columnspan=2, padx=16, pady=(0, 3), sticky="w")
 
         self.source_var = ctk.StringVar()
@@ -340,6 +371,7 @@ class SortirFotoApp(ctk.CTk):
             height=36,
             corner_radius=8,
             fg_color=BG_INPUT,
+            bg_color=BG_CARD,
             border_color=BORDER_SUBTLE,
             text_color=TEXT_PRIMARY,
             placeholder_text="Pilih folder lokal atau drive eksternal (SD Card / HDD)",
@@ -353,6 +385,7 @@ class SortirFotoApp(ctk.CTk):
             height=36,
             corner_radius=8,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             border_width=1,
@@ -369,15 +402,17 @@ class SortirFotoApp(ctk.CTk):
             variable=self.subfolder_var,
             font=ctk.CTkFont(family="Segoe UI", size=12),
             text_color=TEXT_SECONDARY,
+            bg_color=BG_CARD,
             progress_color=ACCENT_PRIMARY,
         )
         self.subfolder_chk.grid(row=3, column=0, columnspan=2, padx=16, pady=(2, 10), sticky="w")
 
-        ctk.CTkLabel(
+        self._tk_label(
             folder_frame,
             text="Lokasi Hasil Sortir",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            fg_pair=TEXT_PRIMARY,
+            bg_pair=BG_CARD,
         ).grid(row=4, column=0, columnspan=2, padx=16, pady=(2, 4), sticky="w")
 
         self.output_mode_var = ctk.StringVar(value="same")
@@ -389,6 +424,7 @@ class SortirFotoApp(ctk.CTk):
             height=34,
             corner_radius=8,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             unselected_color=BG_CONTROL,
             unselected_hover_color=BG_CONTROL_HOVER,
             selected_color=SEG_SELECTED,
@@ -405,6 +441,7 @@ class SortirFotoApp(ctk.CTk):
             height=36,
             corner_radius=8,
             fg_color=BG_INPUT,
+            bg_color=BG_CARD,
             border_color=BORDER_SUBTLE,
             text_color=TEXT_PRIMARY,
             placeholder_text="Pilih folder tujuan khusus...",
@@ -419,6 +456,7 @@ class SortirFotoApp(ctk.CTk):
             height=36,
             corner_radius=8,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             border_width=1,
@@ -438,7 +476,7 @@ class SortirFotoApp(ctk.CTk):
             row=0, column=0, padx=16, pady=(14, 8), sticky="w"
         )
 
-        self._chk_container = ctk.CTkFrame(opt_frame, fg_color="transparent")
+        self._chk_container = self._tk_frame(opt_frame, BG_CARD)
         self._chk_container.grid(row=1, column=0, padx=16, pady=(0, 10), sticky="ew")
 
         self.chk_dup_var = ctk.BooleanVar(value=True)
@@ -449,22 +487,22 @@ class SortirFotoApp(ctk.CTk):
         self.chk_shaky_var = ctk.BooleanVar(value=True)
 
         self.chk_dup = ctk.CTkCheckBox(
-            self._chk_container, text="Duplikat / Burst", variable=self.chk_dup_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER
+            self._chk_container, text="Duplikat / Burst", variable=self.chk_dup_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, bg_color=BG_CARD
         )
         self.chk_face = ctk.CTkCheckBox(
-            self._chk_container, text="Wajah jelas & lurus", variable=self.chk_face_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER
+            self._chk_container, text="Wajah jelas & lurus", variable=self.chk_face_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, bg_color=BG_CARD
         )
         self.chk_req_face = ctk.CTkCheckBox(
-            self._chk_container, text="Wajib ada wajah", variable=self.chk_req_face_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER
+            self._chk_container, text="Wajib ada wajah", variable=self.chk_req_face_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, bg_color=BG_CARD
         )
         self.chk_eyes = ctk.CTkCheckBox(
-            self._chk_container, text="Mata merem", variable=self.chk_eyes_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER
+            self._chk_container, text="Mata merem", variable=self.chk_eyes_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, bg_color=BG_CARD
         )
         self.chk_blur = ctk.CTkCheckBox(
-            self._chk_container, text="Blur", variable=self.chk_blur_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER
+            self._chk_container, text="Blur", variable=self.chk_blur_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, bg_color=BG_CARD
         )
         self.chk_shaky = ctk.CTkCheckBox(
-            self._chk_container, text="Shaky / Goyang", variable=self.chk_shaky_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER
+            self._chk_container, text="Shaky / Goyang", variable=self.chk_shaky_var, fg_color=ACCENT_PRIMARY, hover_color=ACCENT_HOVER, bg_color=BG_CARD
         )
         self._criteria_widgets = (
             self.chk_dup,
@@ -475,11 +513,12 @@ class SortirFotoApp(ctk.CTk):
             self.chk_shaky,
         )
 
-        ctk.CTkLabel(
+        self._tk_label(
             opt_frame,
             text="Sensitivitas",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            font=("Segoe UI", 9, "bold"),
+            fg_pair=TEXT_PRIMARY,
+            bg_pair=BG_CARD,
         ).grid(row=2, column=0, padx=16, pady=(2, 4), sticky="w")
 
         self.sens_var = ctk.StringVar(value="Normal")
@@ -490,6 +529,7 @@ class SortirFotoApp(ctk.CTk):
             height=34,
             corner_radius=8,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             unselected_color=BG_CONTROL,
             unselected_hover_color=BG_CONTROL_HOVER,
             selected_color=SEG_SELECTED,
@@ -499,23 +539,24 @@ class SortirFotoApp(ctk.CTk):
         )
         self.sens_seg.grid(row=3, column=0, padx=16, pady=(0, 6), sticky="ew")
 
-        self.sens_desc = ctk.CTkLabel(
+        self.sens_desc = self._tk_label(
             opt_frame,
             text=_PRESET_DESC["Normal"],
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=TEXT_SECONDARY,
+            font=("Segoe UI", 8),
+            fg_pair=TEXT_SECONDARY,
+            bg_pair=BG_CARD,
             anchor="w",
             justify="left",
-            wraplength=380,
+            wraplength=360,
         )
         self.sens_desc.grid(row=4, column=0, padx=16, pady=(0, 14), sticky="ew")
 
         # Action bar
-        action_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        action_frame = self._tk_frame(parent, BG_APP)
         action_frame.grid(row=2, column=0, pady=(4, 8), sticky="ew")
         action_frame.grid_columnconfigure(0, weight=1)
 
-        left_actions = ctk.CTkFrame(action_frame, fg_color="transparent")
+        left_actions = self._tk_frame(action_frame, BG_APP)
         left_actions.grid(row=0, column=0, sticky="w")
 
         self.start_btn = ctk.CTkButton(
@@ -525,6 +566,7 @@ class SortirFotoApp(ctk.CTk):
             height=42,
             corner_radius=8,
             fg_color=ACCENT_PRIMARY,
+            bg_color=BG_APP,
             hover_color=ACCENT_HOVER,
             text_color=ACCENT_TEXT,
             text_color_disabled=TEXT_MUTED,
@@ -541,6 +583,7 @@ class SortirFotoApp(ctk.CTk):
             height=42,
             corner_radius=8,
             fg_color=BG_CONTROL,
+            bg_color=BG_APP,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             border_width=1,
@@ -558,6 +601,7 @@ class SortirFotoApp(ctk.CTk):
             height=42,
             corner_radius=8,
             fg_color="transparent",
+            bg_color=BG_APP,
             hover_color=BG_CONTROL_HOVER,
             border_width=1,
             border_color=BORDER_STRONG,
@@ -569,13 +613,13 @@ class SortirFotoApp(ctk.CTk):
         )
         self.undo_btn.grid(row=0, column=1, padx=(8, 0), sticky="e")
 
-        # Card 4: Activity Log expands vertically to fill the bottom of the left rail
+        # Card 4: Native tk.Text log (zero CTkScrollbar re-entrant update_idletasks() during resize!)
         self._log_frame = self._card(parent)
         self._log_frame.grid(row=3, column=0, pady=(4, 4), sticky="nsew")
         self._log_frame.grid_columnconfigure(0, weight=1)
         self._log_frame.grid_rowconfigure(1, weight=1)
 
-        log_header = ctk.CTkFrame(self._log_frame, fg_color="transparent")
+        log_header = self._tk_frame(self._log_frame, BG_CARD)
         log_header.grid(row=0, column=0, padx=14, pady=(10, 4), sticky="ew")
         log_header.grid_columnconfigure(0, weight=1)
 
@@ -588,6 +632,7 @@ class SortirFotoApp(ctk.CTk):
             height=26,
             corner_radius=6,
             fg_color="transparent",
+            bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=11),
@@ -603,6 +648,7 @@ class SortirFotoApp(ctk.CTk):
             height=26,
             corner_radius=6,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=11),
@@ -611,45 +657,63 @@ class SortirFotoApp(ctk.CTk):
         )
         self.toggle_log_btn.grid(row=0, column=2)
 
-        self.log_box = ctk.CTkTextbox(
-            self._log_frame,
-            height=130,
-            corner_radius=8,
-            fg_color=BG_SUBTLE,
-            text_color=TEXT_PRIMARY,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            font=ctk.CTkFont(family="Consolas", size=11),
+        self._log_wrap = tk.Frame(self._log_frame, bd=0, highlightthickness=1)
+        self._tk_theme(
+            self._log_wrap,
+            bg=BG_SUBTLE,
+            highlightbackground=BORDER_SUBTLE,
+            highlightcolor=BORDER_SUBTLE,
+        )
+        self._log_wrap.grid(row=1, column=0, padx=12, pady=(2, 12), sticky="nsew")
+        self._log_wrap.grid_columnconfigure(0, weight=1)
+        self._log_wrap.grid_rowconfigure(0, weight=1)
+
+        self.log_box = tk.Text(
+            self._log_wrap,
+            height=6,
+            wrap="word",
+            bd=0,
+            highlightthickness=0,
+            padx=8,
+            pady=6,
+            font=("Consolas", 9),
             state="disabled",
         )
-        self.log_box.grid(row=1, column=0, padx=12, pady=(2, 12), sticky="nsew")
+        self._tk_theme(self.log_box, bg=BG_SUBTLE, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY)
+        self.log_box.grid(row=0, column=0, sticky="nsew")
 
-    def _build_right_column(self, parent: ctk.CTkFrame) -> None:
+        log_sb = tk.Scrollbar(self._log_wrap, orient="vertical", command=self.log_box.yview)
+        log_sb.grid(row=0, column=1, sticky="ns")
+        self.log_box.configure(yscrollcommand=log_sb.set)
+
+    def _build_right_column(self, parent: tk.Frame) -> None:
         # Card 3: Status, Progress, Distribution Bar, Result Cards
         prog_frame = self._card(parent)
         prog_frame.grid(row=0, column=0, pady=(4, 8), sticky="ew")
         prog_frame.grid_columnconfigure((0, 1, 2), weight=1, uniform="rescards")
 
-        top_prog = ctk.CTkFrame(prog_frame, fg_color="transparent")
+        top_prog = self._tk_frame(prog_frame, BG_CARD)
         top_prog.grid(row=0, column=0, columnspan=3, padx=16, pady=(14, 4), sticky="ew")
         top_prog.grid_columnconfigure(0, weight=1)
 
-        self.phase_label = ctk.CTkLabel(
+        self.phase_label = self._tk_label(
             top_prog,
             text="Siap menyortir foto.",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            font=("Segoe UI", 10, "bold"),
+            fg_pair=TEXT_PRIMARY,
+            bg_pair=BG_CARD,
             anchor="w",
             justify="left",
             wraplength=420,
         )
         self.phase_label.grid(row=0, column=0, sticky="ew", padx=(0, 8))
 
-        self.speed_label = ctk.CTkLabel(
+        self.speed_label = self._tk_label(
             top_prog,
             text="",
-            font=ctk.CTkFont(family="Consolas", size=11),
-            text_color=TEXT_SECONDARY,
+            font=("Consolas", 9),
+            fg_pair=TEXT_SECONDARY,
+            bg_pair=BG_CARD,
             anchor="e",
         )
         self.speed_label.grid(row=0, column=1, sticky="e")
@@ -659,6 +723,7 @@ class SortirFotoApp(ctk.CTk):
             height=8,
             corner_radius=4,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             progress_color=ACCENT_PRIMARY,
         )
         self.progress_bar.grid(row=1, column=0, columnspan=3, padx=16, pady=(4, 10), sticky="ew")
@@ -668,8 +733,8 @@ class SortirFotoApp(ctk.CTk):
         self.ragu_label = self._make_counter_card(prog_frame, 1, "Ragu", "ragu")
         self.kurang_label = self._make_counter_card(prog_frame, 2, "Kurang", "kurang")
 
-        # Real category distribution bar (renders proportional segments when sorted total > 0)
-        dist_row = ctk.CTkFrame(prog_frame, fg_color="transparent")
+        # Real category distribution bar
+        dist_row = self._tk_frame(prog_frame, BG_CARD)
         dist_row.grid(row=3, column=0, columnspan=3, padx=16, pady=(6, 4), sticky="ew")
         dist_row.grid_columnconfigure(0, weight=1)
 
@@ -683,16 +748,17 @@ class SortirFotoApp(ctk.CTk):
         self._dist_canvas.grid(row=0, column=0, sticky="ew", pady=(0, 4))
         self._dist_canvas.bind("<Configure>", lambda _e: self._redraw_distribution_bar())
 
-        self._dist_label = ctk.CTkLabel(
+        self._dist_label = self._tk_label(
             dist_row,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
-            text_color=TEXT_SECONDARY,
+            font=("Segoe UI", 8),
+            fg_pair=TEXT_SECONDARY,
+            bg_pair=BG_CARD,
             anchor="w",
         )
         self._dist_label.grid(row=1, column=0, sticky="w")
 
-        open_row = ctk.CTkFrame(prog_frame, fg_color="transparent")
+        open_row = self._tk_frame(prog_frame, BG_CARD)
         open_row.grid(row=4, column=0, columnspan=3, padx=12, pady=(2, 12), sticky="ew")
         open_row.grid_columnconfigure((0, 1, 2), weight=1, uniform="openbtns")
 
@@ -708,15 +774,15 @@ class SortirFotoApp(ctk.CTk):
 
         self._build_gallery_view(self._stage_card)
         self._build_live_scan_view(self._stage_card)
-        self._gallery_view.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        self._gallery_view.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=8, pady=8)
 
     def _build_gallery_view(self, parent: ctk.CTkFrame) -> None:
-        self._gallery_view = ctk.CTkFrame(parent, fg_color="transparent")
+        self._gallery_view = self._tk_frame(parent, BG_CARD)
         self._gallery_view.grid_columnconfigure(0, weight=1)
         self._gallery_view.grid_rowconfigure(1, weight=1)
 
-        g_header = ctk.CTkFrame(self._gallery_view, fg_color="transparent")
-        g_header.grid(row=0, column=0, padx=16, pady=(12, 8), sticky="ew")
+        g_header = self._tk_frame(self._gallery_view, BG_CARD)
+        g_header.grid(row=0, column=0, padx=8, pady=(4, 8), sticky="ew")
         g_header.grid_columnconfigure(0, weight=1)
 
         self._section_title(g_header, "Pratinjau Cepat").grid(row=0, column=0, sticky="w")
@@ -729,6 +795,7 @@ class SortirFotoApp(ctk.CTk):
             height=30,
             corner_radius=7,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             unselected_color=BG_CONTROL,
             unselected_hover_color=BG_CONTROL_HOVER,
             selected_color=SEG_SELECTED,
@@ -745,6 +812,7 @@ class SortirFotoApp(ctk.CTk):
             height=30,
             corner_radius=7,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             border_width=1,
@@ -755,61 +823,66 @@ class SortirFotoApp(ctk.CTk):
         )
         self._gallery_open_btn.grid(row=0, column=2)
 
-        self._gallery_grid = ctk.CTkFrame(self._gallery_view, fg_color="transparent")
-        self._gallery_grid.grid(row=1, column=0, padx=14, pady=(0, 14), sticky="nsew")
+        self._gallery_grid = self._tk_frame(self._gallery_view, BG_CARD)
+        self._gallery_grid.grid(row=1, column=0, padx=4, pady=(0, 4), sticky="nsew")
 
     def _build_live_scan_view(self, parent: ctk.CTkFrame) -> None:
-        self._scan_preview_frame = ctk.CTkFrame(parent, fg_color="transparent")
+        self._scan_preview_frame = self._tk_frame(parent, BG_CARD)
         self._scan_preview_frame.grid_columnconfigure(0, weight=1)
         self._scan_preview_frame.grid_rowconfigure(1, weight=1)
 
-        s_header = ctk.CTkFrame(self._scan_preview_frame, fg_color="transparent")
-        s_header.grid(row=0, column=0, padx=16, pady=(12, 8), sticky="ew")
+        s_header = self._tk_frame(self._scan_preview_frame, BG_CARD)
+        s_header.grid(row=0, column=0, padx=8, pady=(4, 8), sticky="ew")
         self._section_title(s_header, "Pemindaian Langsung").pack(side="left")
 
-        center = ctk.CTkFrame(self._scan_preview_frame, fg_color="transparent")
-        center.grid(row=1, column=0, padx=16, pady=(4, 16), sticky="nsew")
+        center = self._tk_frame(self._scan_preview_frame, BG_CARD)
+        center.grid(row=1, column=0, padx=8, pady=(4, 8), sticky="nsew")
         center.grid_columnconfigure(0, weight=1)
 
-        thumb_box = ctk.CTkFrame(
+        thumb_box = tk.Frame(
             center,
             width=THUMB_MAX_W + 16,
             height=THUMB_MAX_H + 14,
-            fg_color=DARKROOM_CANVAS,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            corner_radius=8,
+            bg=DARKROOM_CANVAS,
+            highlightthickness=1,
+            bd=0,
         )
+        self._tk_theme(thumb_box, highlightbackground=BORDER_SUBTLE, highlightcolor=BORDER_SUBTLE)
         thumb_box.grid(row=0, column=0, pady=(10, 10))
         thumb_box.grid_propagate(False)
 
-        self._scan_thumb_label = ctk.CTkLabel(
+        self._scan_thumb_label = tk.Label(
             thumb_box,
             text="Memuat...",
-            text_color=TEXT_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            bg=DARKROOM_CANVAS,
+            font=("Segoe UI", 9),
+            bd=0,
         )
+        self._tk_theme(self._scan_thumb_label, fg=TEXT_MUTED)
         self._scan_thumb_label.place(relx=0.5, rely=0.5, anchor="center")
 
-        self._scan_status_label = ctk.CTkLabel(
+        self._scan_status_label = self._tk_label(
             center,
             text="Sedang dipindai",
-            font=ctk.CTkFont(family="Segoe UI", size=12),
-            text_color=TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+            fg_pair=TEXT_SECONDARY,
+            bg_pair=BG_CARD,
         )
         self._scan_status_label.grid(row=1, column=0)
 
-        self._scan_name_label = ctk.CTkLabel(
+        self._scan_name_label = self._tk_label(
             center,
             text="",
-            font=ctk.CTkFont(family="Consolas", size=13, weight="bold"),
-            text_color=TEXT_PRIMARY,
+            font=("Consolas", 10, "bold"),
+            fg_pair=TEXT_PRIMARY,
+            bg_pair=BG_CARD,
         )
         self._scan_name_label.grid(row=2, column=0, pady=(2, 6))
 
         self._scan_cat_badge = ctk.CTkLabel(
             center,
             text="",
+            bg_color=BG_CARD,
             font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
             corner_radius=6,
             padx=10,
@@ -822,17 +895,15 @@ class SortirFotoApp(ctk.CTk):
         col: int,
         title: str,
         category: Category,
-    ) -> ctk.CTkLabel:
+    ) -> tk.Label:
         th = CATEGORY_CARD_THEME[category]
-        card = ctk.CTkFrame(
+        card = tk.Frame(
             parent,
-            fg_color=BG_SUBTLE,
-            border_width=1,
-            border_color=BORDER_SUBTLE,
-            corner_radius=10,
+            bd=0,
+            highlightthickness=1,
             cursor="hand2",
+            takefocus=1,
         )
-        tk.Frame.configure(card, takefocus=1)
         card.grid(
             row=2,
             column=col,
@@ -841,31 +912,13 @@ class SortirFotoApp(ctk.CTk):
             sticky="ew",
         )
 
-        lbl_title = ctk.CTkLabel(
-            card,
-            text=title,
-            text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-            cursor="hand2",
-        )
+        lbl_title = tk.Label(card, text=title, font=("Segoe UI", 9, "bold"), bd=0, cursor="hand2")
         lbl_title.pack(pady=(10, 0))
 
-        val = ctk.CTkLabel(
-            card,
-            text="0",
-            text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=26, weight="bold"),
-            cursor="hand2",
-        )
+        val = tk.Label(card, text="0", font=("Segoe UI", 20, "bold"), bd=0, cursor="hand2")
         val.pack(pady=(0, 1))
 
-        hint = ctk.CTkLabel(
-            card,
-            text="Belum ada hasil",
-            text_color=TEXT_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=10),
-            cursor="hand2",
-        )
+        hint = tk.Label(card, text="Belum ada hasil", font=("Segoe UI", 8), bd=0, cursor="hand2")
         hint.pack(pady=(0, 10))
 
         info = {
@@ -881,21 +934,27 @@ class SortirFotoApp(ctk.CTk):
         def _is_active() -> bool:
             return bool(info["active"])
 
+        def _paint(bg_pair: tuple[str, str]) -> None:
+            bg = self._mode_color(bg_pair)
+            card.configure(bg=bg)
+            lbl_title.configure(bg=bg)
+            val.configure(bg=bg)
+            hint.configure(bg=bg)
+
         def _on_enter(_e: object) -> None:
             if not self._is_running and _is_active():
-                card.configure(fg_color=th["hover"])
+                _paint(th["hover"])
 
         def _on_leave(_e: object) -> None:
-            card.configure(fg_color=th["bg"] if _is_active() else BG_SUBTLE)
+            _paint(th["bg"] if _is_active() else BG_SUBTLE)
 
         def _on_focus_in(_e: object) -> None:
-            card.configure(border_color=FOCUS_RING, border_width=2)
+            ring = self._mode_color(FOCUS_RING)
+            card.configure(highlightbackground=ring, highlightcolor=ring, highlightthickness=2)
 
         def _on_focus_out(_e: object) -> None:
-            card.configure(
-                border_color=th["border"] if _is_active() else BORDER_SUBTLE,
-                border_width=1,
-            )
+            border = self._mode_color(th["border"] if _is_active() else BORDER_SUBTLE)
+            card.configure(highlightbackground=border, highlightcolor=border, highlightthickness=1)
 
         card.bind("<FocusIn>", _on_focus_in)
         card.bind("<FocusOut>", _on_focus_out)
@@ -908,25 +967,38 @@ class SortirFotoApp(ctk.CTk):
             w.bind("<Leave>", _on_leave)
         return val
 
-    def _update_result_card_styles(self, counts: dict[str, int], has_output: bool) -> None:
+    def _apply_result_card_colors(self) -> None:
         for cat, info in self._result_cards.items():
             th = info["theme"]  # type: ignore[assignment]
-            card: ctk.CTkFrame = info["card"]  # type: ignore[assignment]
-            lbl_title: ctk.CTkLabel = info["title"]  # type: ignore[assignment]
-            hint: ctk.CTkLabel = info["hint"]  # type: ignore[assignment]
-            count = counts.get(cat, 0)
-            info["active"] = has_output
-            if has_output:
-                card.configure(fg_color=th["bg"], border_color=th["border"], border_width=1)
-                lbl_title.configure(text_color=th["label"])
+            card: tk.Frame = info["card"]  # type: ignore[assignment]
+            lbl_title: tk.Label = info["title"]  # type: ignore[assignment]
+            val: tk.Label = info["val"]  # type: ignore[assignment]
+            hint: tk.Label = info["hint"]  # type: ignore[assignment]
+            count = self._last_counts.get(cat, 0)
+            active = bool(info["active"])
+            if active:
+                bg = self._mode_color(th["bg"])
+                border = self._mode_color(th["border"])
+                card.configure(bg=bg, highlightbackground=border, highlightcolor=border)
+                lbl_title.configure(fg=self._mode_color(th["label"]), bg=bg)
+                val.configure(fg=self._mode_color(TEXT_PRIMARY), bg=bg)
                 hint.configure(
                     text="Buka preview" if count > 0 else "Kosong",
-                    text_color=th["sub"],
+                    fg=self._mode_color(th["sub"]),
+                    bg=bg,
                 )
             else:
-                card.configure(fg_color=BG_SUBTLE, border_color=BORDER_SUBTLE, border_width=1)
-                lbl_title.configure(text_color=TEXT_SECONDARY)
-                hint.configure(text="Belum ada hasil", text_color=TEXT_MUTED)
+                bg = self._mode_color(BG_SUBTLE)
+                border = self._mode_color(BORDER_SUBTLE)
+                card.configure(bg=bg, highlightbackground=border, highlightcolor=border)
+                lbl_title.configure(fg=self._mode_color(TEXT_SECONDARY), bg=bg)
+                val.configure(fg=self._mode_color(TEXT_PRIMARY), bg=bg)
+                hint.configure(text="Belum ada hasil", fg=self._mode_color(TEXT_MUTED), bg=bg)
+
+    def _update_result_card_styles(self, counts: dict[str, int], has_output: bool) -> None:
+        for info in self._result_cards.values():
+            info["active"] = has_output
+        self._apply_result_card_colors()
 
     def _redraw_distribution_bar(self) -> None:
         canvas = self._dist_canvas
@@ -966,13 +1038,14 @@ class SortirFotoApp(ctk.CTk):
             )
         )
 
-    def _make_explorer_btn(self, parent: ctk.CTkFrame, col: int, text: str, category: Category) -> ctk.CTkButton:
+    def _make_explorer_btn(self, parent: tk.Frame, col: int, text: str, category: Category) -> ctk.CTkButton:
         btn = ctk.CTkButton(
             parent,
             text=text,
             height=30,
             corner_radius=7,
             fg_color=BG_CONTROL,
+            bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             font=ctk.CTkFont(family="Segoe UI", size=11),
@@ -986,25 +1059,32 @@ class SortirFotoApp(ctk.CTk):
     def _on_window_configure(self, event: object) -> None:
         if getattr(event, "widget", None) is not self or self._closed:
             return
-        if self._resize_after_id is not None:
-            self.after_cancel(self._resize_after_id)
         width = int(getattr(event, "width", self.winfo_width()))
-        self._resize_after_id = self.after(80, lambda w=width: self._apply_responsive_layout(w))
+        if width <= 0 or width == self._last_layout_width:
+            return
+        self._last_layout_width = width
+        if self._resize_after_id is not None:
+            try:
+                self.after_cancel(self._resize_after_id)
+            except Exception:
+                pass
+        self._resize_after_id = self.after(150, lambda w=width: self._apply_responsive_layout(w))
 
     def _apply_responsive_layout(self, width: int) -> None:
         self._resize_after_id = None
         if self._closed:
             return
+        self._last_layout_width = width
         wide = is_wide_layout(width)
         if wide != self._is_wide:
             self._is_wide = wide
             if wide:
                 self._body.grid_columnconfigure(0, weight=0, minsize=LEFT_RAIL_WIDTH, uniform="")
-                self._body.grid_columnconfigure(1, weight=1, minsize=460, uniform="")
+                self._body.grid_columnconfigure(1, weight=1, minsize=440, uniform="")
                 self._body.grid_rowconfigure(0, weight=1)
                 self._body.grid_rowconfigure(1, weight=0)
-                self._left_col.grid(row=0, column=0, padx=(18, 9), pady=(8, 12), sticky="nsew")
-                self._right_col.grid(row=0, column=1, padx=(9, 18), pady=(8, 12), sticky="nsew")
+                self._left_col.grid(row=0, column=0, padx=(18, 9), pady=(10, 14), sticky="nsew")
+                self._right_col.grid(row=0, column=1, padx=(9, 18), pady=(10, 14), sticky="nsew")
             else:
                 self._body.grid_columnconfigure(0, weight=1, minsize=0, uniform="")
                 self._body.grid_columnconfigure(1, weight=0, minsize=0, uniform="")
@@ -1028,18 +1108,24 @@ class SortirFotoApp(ctk.CTk):
         if (new_cols, new_max) != (self._gallery_cols, self._gallery_max_items):
             self._gallery_cols = new_cols
             self._gallery_max_items = new_max
-            if not self._is_running and not self._has_scan_preview:
-                self._refresh_gallery()
+            if not self._is_running and not self._has_scan_preview and self._gallery_tile_frames:
+                self._relayout_gallery_tiles()
 
-        self.sens_desc.configure(wraplength=max(220, left_w - 20))
-        self.phase_label.configure(wraplength=max(200, stage_w - 140))
+        sens_wrap = max(220, left_w - 20)
+        if abs(sens_wrap - self._last_sens_wrap) >= 24:
+            self._last_sens_wrap = sens_wrap
+            self.sens_desc.configure(wraplength=sens_wrap)
+        phase_wrap = max(200, stage_w - 140)
+        if abs(phase_wrap - self._last_phase_wrap) >= 24:
+            self._last_phase_wrap = phase_wrap
+            self.phase_label.configure(wraplength=phase_wrap)
 
     def _on_theme_change(self, val: str) -> None:
         if val not in ("Dark", "Light"):
             return
         self._appearance_mode = val
         ctk.set_appearance_mode(val)
-        self._redraw_distribution_bar()
+        self._apply_tk_theme()
         self._persist_folder_state()
 
     def _on_sens_change(self, val: str) -> None:
@@ -1056,128 +1142,53 @@ class SortirFotoApp(ctk.CTk):
         self._gallery_category = cat
         self._refresh_gallery()
 
-    def _refresh_gallery(self) -> None:
-        self._gallery_session += 1
-        session = self._gallery_session
-        for w in self._gallery_grid.winfo_children():
-            w.destroy()
-        self._gallery_images.clear()
-        self._gallery_tiles.clear()
-        self._gallery_units = []
+    def _reset_gallery_grid_weights(self) -> None:
+        for c in range(4):
+            self._gallery_grid.grid_columnconfigure(c, weight=0, uniform="")
+        for r in range(4):
+            self._gallery_grid.grid_rowconfigure(r, weight=0, uniform="")
 
-        if self._active_output_dir is None:
-            self._gallery_open_btn.configure(state="disabled")
-            self._gallery_grid.grid_columnconfigure(0, weight=1)
-            self._gallery_grid.grid_rowconfigure(0, weight=1)
-            empty = ctk.CTkFrame(self._gallery_grid, fg_color=BG_SUBTLE, corner_radius=8)
-            empty.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
-            ctk.CTkLabel(
-                empty,
-                text="Belum ada foto untuk ditampilkan.",
-                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-                text_color=TEXT_PRIMARY,
-            ).pack(expand=True, pady=(36, 2))
-            ctk.CTkLabel(
-                empty,
-                text="Pilih folder foto di sebelah kiri lalu klik Mulai Sortir.",
-                font=ctk.CTkFont(family="Segoe UI", size=11),
-                text_color=TEXT_SECONDARY,
-            ).pack(expand=True, pady=(0, 36))
+    def _relayout_gallery_tiles(self) -> None:
+        """Reposition existing gallery tile widgets without rescanning disk or clearing images."""
+        total_tiles = len(self._gallery_tile_frames)
+        if total_tiles == 0:
             return
-
-        units = list_category_units(self._active_output_dir, self._gallery_category)
-        self._gallery_open_btn.configure(state="normal" if units else "disabled")
-        if not units:
-            self._gallery_grid.grid_columnconfigure(0, weight=1)
-            self._gallery_grid.grid_rowconfigure(0, weight=1)
-            empty = ctk.CTkFrame(self._gallery_grid, fg_color=BG_SUBTLE, corner_radius=8)
-            empty.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
-            ctk.CTkLabel(
-                empty,
-                text=f"Folder {_CAT_LABEL[self._gallery_category]} kosong.",
-                font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-                text_color=TEXT_PRIMARY,
-            ).pack(expand=True, pady=(36, 2))
-            ctk.CTkLabel(
-                empty,
-                text="Pilih kategori lain di atas untuk melihat hasil sortir.",
-                font=ctk.CTkFont(family="Segoe UI", size=11),
-                text_color=TEXT_SECONDARY,
-            ).pack(expand=True, pady=(0, 36))
-            return
-
-        shown = units[: self._gallery_max_items]
-        self._gallery_units = shown
         cols = self._gallery_cols
-        rows = (len(shown) + cols - 1) // cols
+        visible_count = min(total_tiles, self._gallery_max_items)
+        rows = (visible_count + cols - 1) // cols
+
+        self._reset_gallery_grid_weights()
         for c in range(cols):
             self._gallery_grid.grid_columnconfigure(c, weight=1, uniform="galcol")
         for r in range(rows):
             self._gallery_grid.grid_rowconfigure(r, weight=1, uniform="galrow")
 
-        cat = self._gallery_category
-        for idx, unit in enumerate(shown):
-            r, c = divmod(idx, cols)
-            tile = ctk.CTkFrame(
-                self._gallery_grid,
-                fg_color=BG_SUBTLE,
-                border_width=1,
-                border_color=BORDER_SUBTLE,
-                corner_radius=8,
-                cursor="hand2",
-            )
-            tk.Frame.configure(tile, takefocus=1)
-            tile.grid(row=r, column=c, padx=5, pady=5, sticky="nsew")
-            tile.grid_columnconfigure(0, weight=1)
-            tile.grid_rowconfigure(0, weight=1)
+        for idx, tile in enumerate(self._gallery_tile_frames):
+            if idx < visible_count:
+                r, c = divmod(idx, cols)
+                tile.grid(row=r, column=c, padx=5, pady=5, sticky="nsew")
+            else:
+                tile.grid_forget()
 
-            matte = ctk.CTkFrame(tile, fg_color=DARKROOM_CANVAS, corner_radius=6)
-            matte.grid(row=0, column=0, padx=6, pady=(6, 4), sticky="nsew")
-            matte.grid_propagate(False)
+        missing: list[tuple[int, Path]] = []
+        for idx in range(visible_count):
+            if idx in self._gallery_loaded_indices:
+                continue
+            path = self._gallery_units[idx].analysis_path
+            cached = self._gallery_thumb_cache.get(path)
+            if cached is not None:
+                self._gallery_thumb_cache.move_to_end(path)
+                lbl = self._gallery_tiles.get(idx)
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(image=cached, text="")
+                    self._gallery_loaded_indices.add(idx)
+            else:
+                missing.append((idx, path))
 
-            img_lbl = ctk.CTkLabel(
-                matte,
-                text="...",
-                text_color=TEXT_MUTED,
-                font=ctk.CTkFont(family="Segoe UI", size=10),
-                cursor="hand2",
-            )
-            img_lbl.place(relx=0.5, rely=0.5, anchor="center")
-            self._gallery_tiles[idx] = img_lbl
+        if missing:
+            self._enqueue_gallery_loads(missing, self._gallery_session)
 
-            name_lbl = ctk.CTkLabel(
-                tile,
-                text=truncate_filename(unit.primary_path.name, 20),
-                font=ctk.CTkFont(family="Consolas", size=10),
-                text_color=TEXT_SECONDARY,
-                cursor="hand2",
-            )
-            name_lbl.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="ew")
-
-            def _enter(_e: object, t: ctk.CTkFrame = tile) -> None:
-                t.configure(border_color=BORDER_STRONG)
-
-            def _leave(_e: object, t: ctk.CTkFrame = tile) -> None:
-                t.configure(border_color=BORDER_SUBTLE)
-
-            def _focus_in(_e: object, t: ctk.CTkFrame = tile) -> None:
-                t.configure(border_color=FOCUS_RING, border_width=2)
-
-            def _focus_out(_e: object, t: ctk.CTkFrame = tile) -> None:
-                t.configure(border_color=BORDER_SUBTLE, border_width=1)
-
-            tile.bind("<FocusIn>", _focus_in)
-            tile.bind("<FocusOut>", _focus_out)
-            tile.bind("<Return>", lambda _e, c_val=cat, i=idx: self._open_preview(c_val, initial_index=i))
-            tile.bind("<space>", lambda _e, c_val=cat, i=idx: self._open_preview(c_val, initial_index=i))
-            for w in (tile, matte, img_lbl, name_lbl):
-                w.bind("<Button-1>", lambda _e, c_val=cat, i=idx: self._open_preview(c_val, initial_index=i))
-                w.bind("<Enter>", _enter)
-                w.bind("<Leave>", _leave)
-
-        # Load gallery thumbnails asynchronously on shared pool (cancels instantly if session changes)
-        jobs = [(idx, unit.analysis_path) for idx, unit in enumerate(shown)]
-
+    def _enqueue_gallery_loads(self, jobs: list[tuple[int, Path]], session: int) -> None:
         def _batch_job() -> None:
             for idx, path in jobs:
                 if self._closed or session != self._gallery_session:
@@ -1189,31 +1200,175 @@ class SortirFotoApp(ctk.CTk):
                 except Exception:
                     pil_img = None
                 if not self._closed and session == self._gallery_session:
-                    self._queue.put(("gallery_thumb", (session, idx, pil_img)))
+                    self._queue.put(("gallery_thumb", (session, idx, path, pil_img)))
 
         self._thumb_pool.submit(_batch_job)
 
-    def _apply_gallery_thumb(self, session: int, idx: int, pil_img: Image.Image | None) -> None:
+    def _refresh_gallery(self) -> None:
+        self._gallery_session += 1
+        for w in self._gallery_grid.winfo_children():
+            w.destroy()
+        self._gallery_tiles.clear()
+        self._gallery_tile_frames.clear()
+        self._gallery_tile_refs.clear()
+        self._gallery_empty_refs.clear()
+        self._gallery_units = []
+        self._gallery_loaded_indices.clear()
+        self._reset_gallery_grid_weights()
+
+        def _show_empty_state(headline: str, detail: str) -> None:
+            self._gallery_grid.grid_columnconfigure(0, weight=1)
+            self._gallery_grid.grid_rowconfigure(0, weight=1)
+            empty = tk.Frame(self._gallery_grid, bd=0, highlightthickness=1)
+            empty.configure(
+                bg=self._mode_color(BG_SUBTLE),
+                highlightbackground=self._mode_color(BORDER_SUBTLE),
+                highlightcolor=self._mode_color(BORDER_SUBTLE),
+            )
+            empty.grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+            lbl1 = tk.Label(
+                empty,
+                text=headline,
+                font=("Segoe UI", 10, "bold"),
+                fg=self._mode_color(TEXT_PRIMARY),
+                bg=self._mode_color(BG_SUBTLE),
+            )
+            lbl1.pack(expand=True, pady=(36, 2))
+            lbl2 = tk.Label(
+                empty,
+                text=detail,
+                font=("Segoe UI", 9),
+                fg=self._mode_color(TEXT_SECONDARY),
+                bg=self._mode_color(BG_SUBTLE),
+            )
+            lbl2.pack(expand=True, pady=(0, 36))
+            self._gallery_empty_refs.extend([
+                (empty, {"bg": BG_SUBTLE, "highlightbackground": BORDER_SUBTLE, "highlightcolor": BORDER_SUBTLE}),
+                (lbl1, {"fg": TEXT_PRIMARY, "bg": BG_SUBTLE}),
+                (lbl2, {"fg": TEXT_SECONDARY, "bg": BG_SUBTLE}),
+            ])
+
+        if self._active_output_dir is None:
+            self._gallery_open_btn.configure(state="disabled")
+            _show_empty_state(
+                "Belum ada foto untuk ditampilkan.",
+                "Pilih folder foto di sebelah kiri lalu klik Mulai Sortir.",
+            )
+            return
+
+        units = list_category_units(self._active_output_dir, self._gallery_category)
+        self._gallery_open_btn.configure(state="normal" if units else "disabled")
+        if not units:
+            _show_empty_state(
+                f"Folder {_CAT_LABEL[self._gallery_category]} kosong.",
+                "Pilih kategori lain di atas untuk melihat hasil sortir.",
+            )
+            return
+
+        shown = units[:6]
+        self._gallery_units = shown
+        cat = self._gallery_category
+        tile_bg = self._mode_color(BG_SUBTLE)
+        tile_border = self._mode_color(BORDER_SUBTLE)
+        tile_fg = self._mode_color(TEXT_SECONDARY)
+        muted_fg = self._mode_color(TEXT_MUTED)
+
+        for idx, unit in enumerate(shown):
+            tile = tk.Frame(
+                self._gallery_grid,
+                bg=tile_bg,
+                highlightbackground=tile_border,
+                highlightcolor=tile_border,
+                highlightthickness=1,
+                bd=0,
+                cursor="hand2",
+                takefocus=1,
+            )
+            tile.grid_columnconfigure(0, weight=1)
+            tile.grid_rowconfigure(0, weight=1)
+
+            matte = tk.Frame(tile, bg=DARKROOM_CANVAS, bd=0, highlightthickness=0)
+            matte.grid(row=0, column=0, padx=6, pady=(6, 4), sticky="nsew")
+            matte.grid_propagate(False)
+
+            img_lbl = tk.Label(
+                matte,
+                text="...",
+                bg=DARKROOM_CANVAS,
+                fg=muted_fg,
+                font=("Segoe UI", 8),
+                bd=0,
+                cursor="hand2",
+            )
+            img_lbl.place(relx=0.5, rely=0.5, anchor="center")
+            self._gallery_tiles[idx] = img_lbl
+            self._gallery_tile_frames.append(tile)
+
+            name_lbl = tk.Label(
+                tile,
+                text=truncate_filename(unit.primary_path.name, 20),
+                font=("Consolas", 8),
+                fg=tile_fg,
+                bg=tile_bg,
+                bd=0,
+                cursor="hand2",
+            )
+            name_lbl.grid(row=1, column=0, padx=6, pady=(0, 6), sticky="ew")
+            self._gallery_tile_refs.append((tile, img_lbl, name_lbl))
+
+            def _enter(_e: object, t: tk.Frame = tile) -> None:
+                c_strong = self._mode_color(BORDER_STRONG)
+                t.configure(highlightbackground=c_strong, highlightcolor=c_strong)
+
+            def _leave(_e: object, t: tk.Frame = tile) -> None:
+                c_sub = self._mode_color(BORDER_SUBTLE)
+                t.configure(highlightbackground=c_sub, highlightcolor=c_sub)
+
+            def _focus_in(_e: object, t: tk.Frame = tile) -> None:
+                ring = self._mode_color(FOCUS_RING)
+                t.configure(highlightbackground=ring, highlightcolor=ring, highlightthickness=2)
+
+            def _focus_out(_e: object, t: tk.Frame = tile) -> None:
+                c_sub = self._mode_color(BORDER_SUBTLE)
+                t.configure(highlightbackground=c_sub, highlightcolor=c_sub, highlightthickness=1)
+
+            tile.bind("<FocusIn>", _focus_in)
+            tile.bind("<FocusOut>", _focus_out)
+            tile.bind("<Return>", lambda _e, c_val=cat, i=idx: self._open_preview(c_val, initial_index=i))
+            tile.bind("<space>", lambda _e, c_val=cat, i=idx: self._open_preview(c_val, initial_index=i))
+            for w in (tile, matte, img_lbl, name_lbl):
+                w.bind("<Button-1>", lambda _e, c_val=cat, i=idx: self._open_preview(c_val, initial_index=i))
+                w.bind("<Enter>", _enter)
+                w.bind("<Leave>", _leave)
+
+        self._relayout_gallery_tiles()
+
+    def _apply_gallery_thumb(self, session: int, idx: int, path: Path, pil_img: Image.Image | None) -> None:
         if self._closed or session != self._gallery_session:
             return
         lbl = self._gallery_tiles.get(idx)
         if lbl is None or not lbl.winfo_exists():
             return
         if pil_img is None:
-            lbl.configure(image=None, text="Gagal muat")
+            lbl.configure(image="", text="Gagal muat")
             return
         w, h = fit_thumbnail_size(pil_img.width, pil_img.height, GALLERY_THUMB_MAX_W, GALLERY_THUMB_MAX_H)
-        ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(w, h))
-        self._gallery_images.append(ctk_img)
-        lbl.configure(image=ctk_img, text="")
+        resized = pil_img.resize((w, h), Image.Resampling.LANCZOS)
+        photo = ImageTk.PhotoImage(resized)
+        self._gallery_thumb_cache[path] = photo
+        self._gallery_thumb_cache.move_to_end(path)
+        while len(self._gallery_thumb_cache) > self._gallery_max_cache:
+            self._gallery_thumb_cache.popitem(last=False)
+        self._gallery_loaded_indices.add(idx)
+        lbl.configure(image=photo, text="")
 
     def _toggle_log(self) -> None:
         self._log_visible = not self._log_visible
         if self._log_visible:
-            self.log_box.grid(row=1, column=0, padx=12, pady=(2, 12), sticky="nsew")
+            self._log_wrap.grid(row=1, column=0, padx=12, pady=(2, 12), sticky="nsew")
             self.toggle_log_btn.configure(text="Sembunyikan")
         else:
-            self.log_box.grid_forget()
+            self._log_wrap.grid_forget()
             self.toggle_log_btn.configure(text="Tampilkan")
 
     def _clear_log(self) -> None:
@@ -1367,7 +1522,7 @@ class SortirFotoApp(ctk.CTk):
             self._has_scan_preview = True
             self._gallery_session += 1
             self._gallery_view.grid_forget()
-            self._scan_preview_frame.grid(row=0, column=0, rowspan=2, sticky="nsew")
+            self._scan_preview_frame.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=8, pady=8)
 
     def _hide_scan_preview(self) -> None:
         self._has_scan_preview = False
@@ -1375,10 +1530,10 @@ class SortirFotoApp(ctk.CTk):
         self._pending_thumb = None
         self._thumb_session += 1
         self._scan_ctk_image = None
-        self._scan_thumb_label.configure(image=None, text="Memuat...")
+        self._scan_thumb_label.configure(image="", text="Memuat...")
         self._scan_cat_badge.grid_forget()
         self._scan_preview_frame.grid_forget()
-        self._gallery_view.grid(row=0, column=0, rowspan=2, sticky="nsew")
+        self._gallery_view.grid(row=0, column=0, rowspan=2, sticky="nsew", padx=8, pady=8)
 
     def _update_scan_preview_meta(self, status_text: str, name: str | None, category: str | None = None) -> None:
         self._show_scan_preview()
@@ -1395,6 +1550,14 @@ class SortirFotoApp(ctk.CTk):
             self._scan_cat_badge.grid(row=3, column=0, pady=(2, 0))
         else:
             self._scan_cat_badge.grid_forget()
+
+    def _set_scan_pil_image(self, pil_img: Image.Image, name: str | None) -> None:
+        w, h = fit_thumbnail_size(pil_img.width, pil_img.height, THUMB_MAX_W, THUMB_MAX_H)
+        resized = pil_img.resize((w, h), Image.Resampling.BILINEAR)
+        self._scan_ctk_image = ImageTk.PhotoImage(resized)
+        self._scan_thumb_label.configure(image=self._scan_ctk_image, text="")
+        if name:
+            self._scan_name_label.configure(text=truncate_filename(name, 38))
 
     def _apply_inline_thumb_jpeg(
         self,
@@ -1417,11 +1580,7 @@ class SortirFotoApp(ctk.CTk):
         self._last_thumb_dispatch = now
         self._last_preview_source = path
         self._pending_thumb = None
-        w, h = fit_thumbnail_size(pil_img.width, pil_img.height, THUMB_MAX_W, THUMB_MAX_H)
-        self._scan_ctk_image = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(w, h))
-        self._scan_thumb_label.configure(image=self._scan_ctk_image, text="")
-        if name:
-            self._scan_name_label.configure(text=truncate_filename(name, 38))
+        self._set_scan_pil_image(pil_img, name)
 
     def _request_scan_thumbnail(
         self,
@@ -1434,7 +1593,7 @@ class SortirFotoApp(ctk.CTk):
         self._update_scan_preview_meta(status_text, name, category)
         if path is None:
             if self._scan_ctk_image is None:
-                self._scan_thumb_label.configure(image=None, text="Tanpa preview")
+                self._scan_thumb_label.configure(image="", text="Tanpa preview")
             return
         if path == self._last_preview_source and not immediate:
             return
@@ -1474,13 +1633,9 @@ class SortirFotoApp(ctk.CTk):
         self._thumb_in_flight = False
         if not self._closed and session == self._thumb_session and self._has_scan_preview:
             if pil_img is not None:
-                w, h = fit_thumbnail_size(pil_img.width, pil_img.height, THUMB_MAX_W, THUMB_MAX_H)
-                self._scan_ctk_image = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=(w, h))
-                self._scan_thumb_label.configure(image=self._scan_ctk_image, text="")
-                if name:
-                    self._scan_name_label.configure(text=truncate_filename(name, 38))
+                self._set_scan_pil_image(pil_img, name)
             elif self._scan_ctk_image is None:
-                self._scan_thumb_label.configure(image=None, text="Preview tidak tersedia")
+                self._scan_thumb_label.configure(image="", text="Preview tidak tersedia")
 
         if not self._closed and self._pending_thumb is not None:
             wait_sec = _THUMB_MIN_INTERVAL_SEC - (time.perf_counter() - self._last_thumb_dispatch)
@@ -1629,11 +1784,12 @@ class SortirFotoApp(ctk.CTk):
         self._pending_thumb = None
         self._thumb_session += 1
         self._gallery_session += 1
+        self._gallery_thumb_cache.clear()
         self.progress_bar.set(0.0)
         self._apply_counts({"bagus": 0, "ragu": 0, "kurang": 0}, has_output=False)
         self.speed_label.configure(text="")
         self._scan_ctk_image = None
-        self._scan_thumb_label.configure(image=None, text="Memindai...")
+        self._scan_thumb_label.configure(image="", text="Memindai...")
         self._update_scan_preview_meta("Menyiapkan pemindaian...", str(src_dir.name), None)
         self._set_running(True)
         self._log(f"=== Mulai sortir: {src_dir} -> {out_dir} (Sensitivitas: {sens_val}) ===")
@@ -1696,8 +1852,8 @@ class SortirFotoApp(ctk.CTk):
                     session, pil_img, name = payload  # type: ignore[misc]
                     self._apply_scan_thumb(session, pil_img, name)
                 elif kind == "gallery_thumb":
-                    session, idx, pil_img = payload  # type: ignore[misc]
-                    self._apply_gallery_thumb(session, idx, pil_img)
+                    session, idx, path, pil_img = payload  # type: ignore[misc]
+                    self._apply_gallery_thumb(session, idx, path, pil_img)
                 elif kind == "done":
                     self._handle_done(payload)  # type: ignore[arg-type]
                 elif kind == "undo_done":
@@ -1781,6 +1937,7 @@ class SortirFotoApp(ctk.CTk):
 
     def _handle_undo_done(self, summary: UndoSummary) -> None:
         self._hide_scan_preview()
+        self._gallery_thumb_cache.clear()
         self._set_running(False)
         self._refresh_gallery()
         self.phase_label.configure(text="Undo selesai.")
