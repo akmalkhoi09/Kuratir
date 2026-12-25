@@ -11,6 +11,35 @@ from sortir_foto.loader import LoadError, load_preview
 _YUNET_CACHE: dict[str, cv2.FaceDetectorYN | None] = {}
 _LANDMARKER_CACHE: dict[str, object] = {}
 _HAAR_CACHE: object = None
+_HANNING_CACHE: dict[int, np.ndarray] = {}
+_YUNET_MAX_EDGE: int = 640
+
+
+def _get_hanning_2d(side: int) -> np.ndarray:
+    win = _HANNING_CACHE.get(side)
+    if win is None:
+        h1d = np.hanning(side).astype(np.float32)
+        win = np.outer(h1d, h1d)
+        _HANNING_CACHE[side] = win
+    return win
+
+
+def _encode_thumb_jpeg(bgr: np.ndarray, max_edge: int = 160) -> bytes | None:
+    h, w = bgr.shape[:2]
+    longest = max(h, w)
+    if longest <= 0:
+        return None
+    if longest > max_edge:
+        scale = max_edge / float(longest)
+        small = cv2.resize(
+            bgr,
+            (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        small = bgr
+    ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), 72])
+    return buf.tobytes() if ok else None
 
 
 def compute_dhash(gray: np.ndarray) -> int:
@@ -95,13 +124,14 @@ def measure_shaky(gray: np.ndarray, exposure_time: float | None = None) -> float
     if gray.size == 0 or min(gray.shape[:2]) < 16:
         return 0.0
 
-    g = gray.astype(np.float64)
-    gx = cv2.Sobel(g, cv2.CV_64F, 1, 0, ksize=3)
-    gy = cv2.Sobel(g, cv2.CV_64F, 0, 1, ksize=3)
+    g = gray.astype(np.float32)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
 
     # Diagonal directional gradients (45 deg and 135 deg)
-    gd1 = (gx + gy) * 0.70710678
-    gd2 = (gx - gy) * 0.70710678
+    inv_sqrt2 = np.float32(0.70710678)
+    gd1 = (gx + gy) * inv_sqrt2
+    gd2 = (gx - gy) * inv_sqrt2
 
     e_x = float(np.sqrt(np.mean(gx * gx)))
     e_y = float(np.sqrt(np.mean(gy * gy)))
@@ -113,11 +143,12 @@ def measure_shaky(gray: np.ndarray, exposure_time: float | None = None) -> float
         return 0.0
 
     # Directional 2nd-order derivatives along all 4 axes (0, 90, 45, 135 deg)
-    d2x = cv2.Sobel(g, cv2.CV_64F, 2, 0, ksize=3)
-    d2y = cv2.Sobel(g, cv2.CV_64F, 0, 2, ksize=3)
-    dxy = cv2.Sobel(g, cv2.CV_64F, 1, 1, ksize=3)
-    d2_d1 = 0.5 * (d2x + d2y) + dxy
-    d2_d2 = 0.5 * (d2x + d2y) - dxy
+    d2x = cv2.Sobel(g, cv2.CV_32F, 2, 0, ksize=3)
+    d2y = cv2.Sobel(g, cv2.CV_32F, 0, 2, ksize=3)
+    dxy = cv2.Sobel(g, cv2.CV_32F, 1, 1, ksize=3)
+    d2_avg = np.float32(0.5) * (d2x + d2y)
+    d2_d1 = d2_avg + dxy
+    d2_d2 = d2_avg - dxy
 
     s2_x = float(np.sqrt(np.mean(d2x * d2x)))
     s2_y = float(np.sqrt(np.mean(d2y * d2y)))
@@ -152,22 +183,23 @@ def measure_shaky(gray: np.ndarray, exposure_time: float | None = None) -> float
 
     # 2D FFT high-frequency directional attenuation check on centered square crop
     h, w = gray.shape[:2]
-    side = min(512, h, w)
+    side = min(256, h, w)
     y0 = (h - side) // 2
     x0 = (w - side) // 2
     crop = g[y0 : y0 + side, x0 : x0 + side]
-    win = np.outer(np.hanning(side), np.hanning(side))
+    win = _get_hanning_2d(side)
     mag = np.abs(np.fft.fftshift(np.fft.fft2((crop - crop.mean()) * win)))
     cy, cx = side // 2, side // 2
     r_inner = max(4, int(side * 0.14))
     r_outer = max(r_inner + 4, int(side * 0.46))
-    band_h = float(np.mean(mag[cy - 6 : cy + 6, cx + r_inner : cx + r_outer]))
-    band_v = float(np.mean(mag[cy + r_inner : cy + r_outer, cx - 6 : cx + 6]))
+    band_hw = max(3, side // 85)
+    band_h = float(np.mean(mag[cy - band_hw : cy + band_hw, cx + r_inner : cx + r_outer]))
+    band_v = float(np.mean(mag[cy + r_inner : cy + r_outer, cx - band_hw : cx + band_hw]))
     fft_ratio = max(band_h, band_v) / (min(band_h, band_v) + eps)
     fft_boost = float(np.clip((fft_ratio - 1.3) / 2.2, 0.0, 1.0))
 
     # Global edge sharpness dampener: crisp scenes retain high Laplacian-to-gradient ratio
-    lap_rms = float(np.sqrt(np.mean(cv2.Laplacian(g, cv2.CV_64F) ** 2)))
+    lap_rms = float(np.sqrt(np.mean(cv2.Laplacian(g, cv2.CV_32F) ** 2)))
     grad_rms = float(np.sqrt(np.mean(gx * gx + gy * gy)))
     global_crisp = lap_rms / (grad_rms + eps)
     crisp_dampener = float(np.clip(1.45 - 0.65 * global_crisp, 0.25, 1.0))
@@ -301,13 +333,27 @@ def _detect_raw_faces(
     h, w = bgr.shape[:2]
     detector = _get_yunet(model_path)
     if detector is not None:
-        detector.setInputSize((w, h))
-        _, faces = detector.detect(bgr)
+        longest = max(h, w)
+        if longest > _YUNET_MAX_EDGE:
+            scale = _YUNET_MAX_EDGE / float(longest)
+            sw = max(1, int(round(w * scale)))
+            sh = max(1, int(round(h * scale)))
+            det_img = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+        else:
+            scale = 1.0
+            sw, sh = w, h
+            det_img = bgr
+        detector.setInputSize((sw, sh))
+        _, faces = detector.detect(det_img)
         if faces is None or len(faces) == 0:
             return []
+        inv_scale = 1.0 / scale
         result: list[tuple[int, int, int, int, float, float]] = []
         for row in faces:
-            x, y, bw, bh = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+            x = int(round(float(row[0]) * inv_scale))
+            y = int(round(float(row[1]) * inv_scale))
+            bw = int(round(float(row[2]) * inv_scale))
+            bh = int(round(float(row[3]) * inv_scale))
             conf = float(row[14]) if len(row) > 14 else 0.8
             re_x, le_x, nx = float(row[4]), float(row[6]), float(row[8])
             eye_mid_x = (re_x + le_x) * 0.5
@@ -344,6 +390,9 @@ def _in_center_zone(face: tuple, img_w: int, img_h: int) -> bool:
 def detect_and_score_faces(
     bgr: np.ndarray,
     model_path: Path | None = None,
+    *,
+    run_landmarker: bool = True,
+    gray: np.ndarray | None = None,
 ) -> FaceMetrics:
     h, w = bgr.shape[:2]
     raw_faces = _detect_raw_faces(bgr, model_path=model_path)
@@ -365,7 +414,7 @@ def detect_and_score_faces(
         if f[3] >= 0.50 * primary_h and _in_center_zone(f, w, h):
             cosubjects.append(f)
 
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    gray_img = gray if gray is not None else cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     scored: list[tuple[float, float, float, float, tuple[int, int, int, int]]] = []
     for f in cosubjects:
         x, y, bw, bh, conf = int(f[0]), int(f[1]), int(f[2]), int(f[3]), float(f[4])
@@ -375,7 +424,7 @@ def detect_and_score_faces(
         y1 = min(h, y + bh)
         if x1 - x0 < 8 or y1 - y0 < 8:
             continue
-        roi = gray[y0:y1, x0:x1]
+        roi = gray_img[y0:y1, x0:x1]
         sharp = measure_sharpness(roi)
         bright = float(np.mean(roi))
         contrast = float(np.std(roi))
@@ -388,7 +437,10 @@ def detect_and_score_faces(
     worst_sharp = min(s[0] for s in scored)
     worst_bright = max((s[1] for s in scored), key=lambda b: abs(b - 128.0))
     worst_contrast = min(s[2] for s in scored)
-    blink_score, mp_pose = _measure_eye_blink_and_pose(bgr, p_bbox)
+    if run_landmarker:
+        blink_score, mp_pose = _measure_eye_blink_and_pose(bgr, p_bbox)
+    else:
+        blink_score, mp_pose = 0.0, None
     pose_angle = mp_pose if mp_pose is not None else float(primary_yaw5 * 45.0)
 
     return FaceMetrics(
@@ -407,7 +459,18 @@ def detect_and_score_faces(
     )
 
 
-def analyze_unit(unit: PhotoUnit, model_path: Path | None = None) -> AnalysisResult:
+def analyze_unit(
+    unit: PhotoUnit,
+    model_path: Path | None = None,
+    *,
+    check_face: bool = True,
+    require_face: bool = False,
+    check_closed_eyes: bool = True,
+    check_blur: bool = True,
+    check_shaky: bool = True,
+    check_duplicate: bool = True,
+    make_thumb: bool = False,
+) -> AnalysisResult:
     try:
         loaded = load_preview(unit.analysis_path, max_edge=MAX_ANALYSIS_EDGE)
     except LoadError as exc:
@@ -423,12 +486,27 @@ def analyze_unit(unit: PhotoUnit, model_path: Path | None = None) -> AnalysisRes
             load_error=str(exc),
         )
 
-    gray = cv2.cvtColor(loaded.bgr, cv2.COLOR_BGR2GRAY)
-    face = detect_and_score_faces(loaded.bgr, model_path=model_path)
-    blur_score = measure_bokeh_safe_sharpness(gray, face.primary_bbox)
-    shaky_score = measure_shaky(_center_crop(gray), exposure_time=loaded.exposure_time)
-    dhash = compute_dhash(gray)
-    center_dhash = compute_center_dhash(gray)
+    need_face = check_face or require_face or check_closed_eyes
+    need_landmarker = check_face or check_closed_eyes
+    need_blur = check_blur or check_duplicate
+
+    thumb_jpeg = _encode_thumb_jpeg(loaded.bgr) if make_thumb else None
+    gray = cv2.cvtColor(loaded.bgr, cv2.COLOR_BGR2GRAY) if (need_face or need_blur or check_shaky or check_duplicate) else None
+
+    if need_face and gray is not None:
+        face = detect_and_score_faces(
+            loaded.bgr,
+            model_path=model_path,
+            run_landmarker=need_landmarker,
+            gray=gray,
+        )
+    else:
+        face = FaceMetrics(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None, 0.0)
+
+    blur_score = measure_bokeh_safe_sharpness(gray, face.primary_bbox) if (need_blur and gray is not None) else 0.0
+    shaky_score = measure_shaky(_center_crop(gray), exposure_time=loaded.exposure_time) if (check_shaky and gray is not None) else 0.0
+    dhash = compute_dhash(gray) if (check_duplicate and gray is not None) else 0
+    center_dhash = compute_center_dhash(gray) if (check_duplicate and gray is not None) else 0
 
     return AnalysisResult(
         unit=unit,
@@ -440,4 +518,5 @@ def analyze_unit(unit: PhotoUnit, model_path: Path | None = None) -> AnalysisRes
         face=face,
         load_error=None,
         center_dhash=center_dhash,
+        thumb_jpeg=thumb_jpeg,
     )

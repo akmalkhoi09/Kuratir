@@ -37,15 +37,19 @@ def save_ui_state(
     output_dir: str,
     output_mode: str,
     state_file: Path | None = None,
+    appearance_mode: str | None = None,
 ) -> None:
     target = state_file or default_ui_state_file()
+    existing_mode = load_ui_state(target).get("appearance_mode") if appearance_mode is None else appearance_mode
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, str] = {
             "source_dir": source_dir,
             "output_dir": output_dir,
             "output_mode": output_mode,
         }
+        if existing_mode in ("Dark", "Light"):
+            payload["appearance_mode"] = existing_mode
         target.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass

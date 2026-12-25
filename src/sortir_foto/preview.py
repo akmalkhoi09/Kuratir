@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import queue
+import threading
 import tkinter as tk
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,21 @@ from sortir_foto.reviewer import (
     reassign_unit,
     undo_reassign,
 )
+from sortir_foto.theme import (
+    DARKROOM_BG,
+    DARKROOM_BORDER,
+    DARKROOM_BORDER_STRONG,
+    DARKROOM_CANVAS,
+    DARKROOM_CHROME,
+    DARKROOM_HOVER,
+    DARKROOM_MUTED,
+    DARKROOM_SURFACE,
+    DARKROOM_TEXT,
+    PREVIEW_CAT_BTN,
+    SIDEBAR_AUTO_COLLAPSE_WIDTH,
+    apply_window_icon,
+    truncate_filename,
+)
 
 MIN_ZOOM: float = 1.0
 MAX_ZOOM: float = 6.0
@@ -32,18 +48,6 @@ _CAT_LABEL: dict[Category, str] = {
     "bagus": "Bagus",
     "ragu": "Ragu",
     "kurang": "Kurang",
-}
-
-_CAT_ACCENT: dict[Category, str] = {
-    "bagus": "#16A34A",
-    "ragu": "#D97706",
-    "kurang": "#DC2626",
-}
-
-_CAT_HOVER: dict[Category, str] = {
-    "bagus": "#15803D",
-    "ragu": "#B45309",
-    "kurang": "#B91C1C",
 }
 
 
@@ -103,32 +107,43 @@ class PreviewWindow(ctk.CTkToplevel):
         output_dir: Path,
         initial_category: Category = "ragu",
         on_counts_changed: Callable[[dict[str, int]], None] | None = None,
+        initial_index: int = 0,
     ) -> None:
         super().__init__(master)
         self.output_dir = Path(output_dir)
         self.current_category: Category = initial_category
         self._on_counts_changed = on_counts_changed
 
-        self.title("Preview & Koreksi Manual — Sortir Foto")
-        self.geometry("1200x780")
-        self.minsize(920, 620)
-        self.configure(fg_color="#0D0F14")
+        self.title("Preview & Koreksi Manual - Kuratir")
+        self.geometry("1180x760")
+        self.minsize(720, 520)
+        self.configure(fg_color=DARKROOM_BG)
+        apply_window_icon(self)
 
         self._units: list[PhotoUnit] = []
         self._index: int = 0
         self._undo_stack: list[ReassignRecord] = []
         self._reasons: dict[str, str] = load_latest_csv_reasons(self.output_dir)
 
+        self._cache_lock = threading.Lock()
         self._img_cache: OrderedDict[Path, Image.Image] = OrderedDict()
-        self._max_cache = 8
+        self._max_cache = 20
         self._current_pil: Image.Image | None = None
         self._tk_image: ImageTk.PhotoImage | None = None
         self._render_token: int = 0
         self._resize_after_id: str | None = None
+        self._win_resize_after_id: str | None = None
         self._hq_after_id: str | None = None
+        self._load_after_id: str | None = None
+        self._prefetch_after_id: str | None = None
         self._img_queue: queue.Queue[tuple[int, Image.Image | None, str | None]] = queue.Queue()
         self._loader_pool = ThreadPoolExecutor(max_workers=1)
         self._closed = False
+
+        # Responsive shell state
+        self._sidebar_visible: bool = True
+        self._auto_collapsed_zone: bool = False
+        self._help_visible: bool = False
 
         # Zoom & pan state
         self._zoom: float = 1.0
@@ -138,9 +153,12 @@ class PreviewWindow(ctk.CTkToplevel):
 
         self._build_ui()
         self._bind_shortcuts()
+        self.bind("<Configure>", self._on_window_configure)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
-        self.switch_category(initial_category)
+        self.switch_category(initial_category, keep_index=initial_index)
+        # Re-apply after CTk's delayed default icon call (after(200, ...))
+        self.after(250, lambda: None if self._closed else apply_window_icon(self))
         self.after(25, self._poll_img_queue)
         self.after(60, self._focus_window)
 
@@ -153,59 +171,85 @@ class PreviewWindow(ctk.CTkToplevel):
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(1, weight=1)
 
-        # Top studio bar
-        top = ctk.CTkFrame(self, fg_color="#151821", border_width=1, border_color="#252A36", corner_radius=12)
-        top.grid(row=0, column=0, columnspan=2, padx=14, pady=(12, 8), sticky="ew")
-        top.grid_columnconfigure(3, weight=1)
+        # Top toolbar
+        top = ctk.CTkFrame(
+            self,
+            fg_color=DARKROOM_CHROME,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            corner_radius=10,
+        )
+        top.grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 6), sticky="ew")
+        top.grid_columnconfigure(4, weight=1)
+
+        self.sidebar_btn = ctk.CTkButton(
+            top,
+            text="Daftar",
+            width=66,
+            height=34,
+            corner_radius=8,
+            fg_color=DARKROOM_SURFACE,
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            cursor="hand2",
+            command=self.toggle_sidebar,
+        )
+        self.sidebar_btn.grid(row=0, column=0, padx=(10, 6), pady=8)
 
         self._tab_btns: dict[Category, ctk.CTkButton] = {}
-        for col, cat in enumerate(("bagus", "ragu", "kurang")):
+        for i, cat in enumerate(("bagus", "ragu", "kurang")):
             btn = ctk.CTkButton(
                 top,
                 text=_CAT_LABEL[cat],
-                width=118,
+                width=106,
                 height=34,
                 corner_radius=8,
+                cursor="hand2",
                 command=lambda c=cat: self.switch_category(c),
             )
-            btn.grid(row=0, column=col, padx=(10 if col == 0 else 4, 4), pady=10)
+            btn.grid(row=0, column=1 + i, padx=3, pady=8)
             self._tab_btns[cat] = btn
 
-        self.info_label = ctk.CTkLabel(
-            top,
-            text="",
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
-            text_color="#F3F5F8",
-            anchor="w",
-        )
-        self.info_label.grid(row=0, column=3, padx=(14, 8), pady=10, sticky="ew")
+        # Flexible spacer at column 4
+        ctk.CTkFrame(top, fg_color="transparent", height=1).grid(row=0, column=4, sticky="ew")
 
-        # Zoom toolbar right inside top bar
-        zoom_bar = ctk.CTkFrame(top, fg_color="#1E232E", corner_radius=8, border_width=1, border_color="#2E3545")
-        zoom_bar.grid(row=0, column=4, padx=6, pady=8)
+        zoom_bar = ctk.CTkFrame(
+            top,
+            fg_color=DARKROOM_SURFACE,
+            corner_radius=8,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+        )
+        zoom_bar.grid(row=0, column=5, padx=6, pady=8)
 
         ctk.CTkButton(
             zoom_bar,
-            text="−",
+            text="-",
             width=30,
             height=28,
             corner_radius=6,
             fg_color="transparent",
-            hover_color="#2B3242",
-            font=ctk.CTkFont(size=15, weight="bold"),
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            cursor="hand2",
             command=self.zoom_out,
         ).pack(side="left", padx=(3, 1), pady=2)
 
         self.zoom_label_btn = ctk.CTkButton(
             zoom_bar,
             text="Fit",
-            width=58,
+            width=54,
             height=28,
             corner_radius=6,
             fg_color="transparent",
-            hover_color="#2B3242",
-            text_color="#D8DEE9",
-            font=ctk.CTkFont(size=12, weight="bold"),
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            cursor="hand2",
             command=self.reset_zoom,
         )
         self.zoom_label_btn.pack(side="left", padx=1, pady=2)
@@ -217,8 +261,10 @@ class PreviewWindow(ctk.CTkToplevel):
             height=28,
             corner_radius=6,
             fg_color="transparent",
-            hover_color="#2B3242",
-            font=ctk.CTkFont(size=15, weight="bold"),
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            cursor="hand2",
             command=self.zoom_in,
         ).pack(side="left", padx=(1, 2), pady=2)
 
@@ -228,53 +274,75 @@ class PreviewWindow(ctk.CTkToplevel):
             width=46,
             height=28,
             corner_radius=6,
-            fg_color="#283042",
-            hover_color="#354059",
-            text_color="#93C5FD",
-            font=ctk.CTkFont(size=11, weight="bold"),
+            fg_color=DARKROOM_HOVER,
+            hover_color=DARKROOM_BORDER_STRONG,
+            text_color=DARKROOM_TEXT,
+            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            cursor="hand2",
             command=self.toggle_focus_zoom,
         ).pack(side="left", padx=(2, 4), pady=2)
 
         self.explorer_btn = ctk.CTkButton(
             top,
-            text="Explorer ↗",
-            width=96,
+            text="Buka Folder",
+            width=94,
             height=34,
             corner_radius=8,
-            fg_color="#232836",
-            hover_color="#2F3647",
-            text_color="#E5E9F0",
+            fg_color=DARKROOM_SURFACE,
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            cursor="hand2",
             command=self._open_current_folder,
         )
-        self.explorer_btn.grid(row=0, column=5, padx=(4, 10), pady=10)
+        self.explorer_btn.grid(row=0, column=6, padx=4, pady=8)
 
-        # Left sidebar file list
-        list_frame = ctk.CTkFrame(
-            self,
-            width=250,
-            fg_color="#141720",
+        self.help_btn = ctk.CTkButton(
+            top,
+            text="?",
+            width=34,
+            height=34,
+            corner_radius=8,
+            fg_color=DARKROOM_SURFACE,
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
             border_width=1,
-            border_color="#242936",
-            corner_radius=12,
+            border_color=DARKROOM_BORDER,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            cursor="hand2",
+            command=self.toggle_help_bar,
         )
-        list_frame.grid(row=1, column=0, padx=(14, 8), pady=4, sticky="nsew")
-        list_frame.grid_rowconfigure(1, weight=1)
-        list_frame.grid_columnconfigure(0, weight=1)
-        list_frame.grid_propagate(False)
+        self.help_btn.grid(row=0, column=7, padx=(4, 10), pady=8)
+
+        # Collapsible left sidebar file list
+        self._list_frame = ctk.CTkFrame(
+            self,
+            width=240,
+            fg_color=DARKROOM_CHROME,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            corner_radius=10,
+        )
+        self._list_frame.grid(row=1, column=0, padx=(12, 6), pady=2, sticky="nsew")
+        self._list_frame.grid_rowconfigure(1, weight=1)
+        self._list_frame.grid_columnconfigure(0, weight=1)
+        self._list_frame.grid_propagate(False)
 
         ctk.CTkLabel(
-            list_frame,
-            text="DAFTAR FOTO",
-            font=ctk.CTkFont(size=10, weight="bold"),
-            text_color="#7C8598",
+            self._list_frame,
+            text="Daftar Foto",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=DARKROOM_MUTED,
             anchor="w",
         ).grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="ew")
 
         self.listbox = tk.Listbox(
-            list_frame,
-            bg="#141720",
-            fg="#E2E6EE",
-            selectbackground="#2563EB",
+            self._list_frame,
+            bg=DARKROOM_CHROME,
+            fg=DARKROOM_TEXT,
+            selectbackground="#B45309",
             selectforeground="#FFFFFF",
             borderwidth=0,
             highlightthickness=0,
@@ -283,30 +351,61 @@ class PreviewWindow(ctk.CTkToplevel):
             exportselection=False,
         )
         self.listbox.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(2, 10))
-        sb = tk.Scrollbar(list_frame, orient="vertical", command=self.listbox.yview)
-        sb.grid(row=1, column=1, sticky="ns", pady=(2, 10), padx=(2, 6))
-        self.listbox.configure(yscrollcommand=sb.set)
         self.listbox.bind("<<ListboxSelect>>", self._on_listbox_select)
 
-        # Right studio photo canvas
-        viewer_frame = ctk.CTkFrame(
-            self,
-            fg_color="#0A0C10",
-            border_width=1,
-            border_color="#232836",
-            corner_radius=12,
+        sb = ctk.CTkScrollbar(
+            self._list_frame,
+            orientation="vertical",
+            command=self.listbox.yview,
+            button_color=DARKROOM_HOVER,
+            button_hover_color=DARKROOM_BORDER_STRONG,
+            fg_color=DARKROOM_CHROME,
         )
-        viewer_frame.grid(row=1, column=1, padx=(0, 14), pady=4, sticky="nsew")
-        viewer_frame.grid_rowconfigure(0, weight=1)
-        viewer_frame.grid_columnconfigure(0, weight=1)
+        sb.grid(row=1, column=1, sticky="ns", pady=(2, 10), padx=(2, 6))
+        self.listbox.configure(yscrollcommand=sb.set)
+
+        # Right studio photo canvas
+        self._viewer_frame = ctk.CTkFrame(
+            self,
+            fg_color=DARKROOM_CANVAS,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            corner_radius=10,
+        )
+        self._viewer_frame.grid(row=1, column=1, padx=(6, 12), pady=2, sticky="nsew")
+        self._viewer_frame.grid_rowconfigure(1, weight=1)
+        self._viewer_frame.grid_columnconfigure(0, weight=1)
+
+        # Top slim info strip inside viewer card
+        file_bar = ctk.CTkFrame(self._viewer_frame, fg_color=DARKROOM_CHROME, corner_radius=7)
+        file_bar.grid(row=0, column=0, padx=8, pady=(8, 2), sticky="ew")
+        file_bar.grid_columnconfigure(0, weight=1)
+
+        self.info_label = ctk.CTkLabel(
+            file_bar,
+            text="",
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            text_color=DARKROOM_TEXT,
+            anchor="w",
+        )
+        self.info_label.grid(row=0, column=0, padx=10, pady=5, sticky="ew")
+
+        self.unit_label = ctk.CTkLabel(
+            file_bar,
+            text="",
+            font=ctk.CTkFont(family="Consolas", size=11),
+            text_color=DARKROOM_MUTED,
+            anchor="e",
+        )
+        self.unit_label.grid(row=0, column=1, padx=(6, 10), pady=5, sticky="e")
 
         self.canvas = tk.Canvas(
-            viewer_frame,
-            bg="#0A0C10",
+            self._viewer_frame,
+            bg=DARKROOM_CANVAS,
             highlightthickness=0,
             borderwidth=0,
         )
-        self.canvas.grid(row=0, column=0, sticky="nsew", padx=8, pady=(8, 4))
+        self.canvas.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
@@ -314,123 +413,223 @@ class PreviewWindow(ctk.CTkToplevel):
         self.canvas.bind("<ButtonRelease-1>", self._on_drag_end)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
 
-        meta_bar = ctk.CTkFrame(viewer_frame, fg_color="#12151D", corner_radius=8)
-        meta_bar.grid(row=1, column=0, padx=10, pady=(2, 10), sticky="ew")
+        # Bottom slim meta strip inside viewer card
+        meta_bar = ctk.CTkFrame(self._viewer_frame, fg_color=DARKROOM_CHROME, corner_radius=7)
+        meta_bar.grid(row=2, column=0, padx=8, pady=(2, 8), sticky="ew")
+        meta_bar.grid_columnconfigure(0, weight=1)
+
         self.reason_bar = ctk.CTkLabel(
             meta_bar,
             text="",
-            text_color="#CBD5E1",
-            font=ctk.CTkFont(size=12),
+            text_color=DARKROOM_TEXT,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             anchor="w",
+            justify="left",
         )
-        self.reason_bar.pack(side="left", padx=12, pady=6)
+        self.reason_bar.grid(row=0, column=0, padx=10, pady=6, sticky="ew")
 
         self.zoom_hint = ctk.CTkLabel(
             meta_bar,
-            text="Scroll: Zoom · Drag: Geser · 2× Klik: 200%",
-            text_color="#64748B",
-            font=ctk.CTkFont(size=11),
+            text="Scroll: Zoom · Drag: Geser · 2x Klik: 200%",
+            text_color=DARKROOM_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             anchor="e",
         )
-        self.zoom_hint.pack(side="right", padx=12, pady=6)
+        self.zoom_hint.grid(row=0, column=1, padx=(6, 10), pady=6, sticky="e")
 
-        # Bottom triage dock
+        # Optional inline shortcut guide bar (hidden by default)
+        self._help_bar = ctk.CTkFrame(
+            self,
+            fg_color=DARKROOM_SURFACE,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            corner_radius=8,
+        )
+        ctk.CTkLabel(
+            self._help_bar,
+            text="Shortcut:  1=Bagus · 2=Ragu · 3=Kurang · Panah / A / D / Spasi=Geser · +/-/0/F=Zoom · B=Daftar · Z=Undo · ?=Bantuan · Esc=Tutup",
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            text_color=DARKROOM_TEXT,
+            justify="left",
+            wraplength=920,
+        ).pack(padx=12, pady=7, anchor="w")
+
+        # Two-row responsive bottom triage dock (prevents crowding/clipping at 720px)
         bottom = ctk.CTkFrame(
             self,
-            fg_color="#151821",
+            fg_color=DARKROOM_CHROME,
             border_width=1,
-            border_color="#252A36",
-            corner_radius=12,
+            border_color=DARKROOM_BORDER,
+            corner_radius=10,
         )
-        bottom.grid(row=2, column=0, columnspan=2, padx=14, pady=(8, 12), sticky="ew")
+        bottom.grid(row=3, column=0, columnspan=2, padx=12, pady=(6, 10), sticky="ew")
+        bottom.grid_columnconfigure(1, weight=1)
 
         left_btns = ctk.CTkFrame(bottom, fg_color="transparent")
-        left_btns.pack(side="left", padx=10, pady=10)
+        left_btns.grid(row=0, column=0, padx=(10, 6), pady=(10, 4), sticky="w")
         ctk.CTkButton(
             left_btns,
-            text="← Prev",
-            width=84,
+            text="Prev",
+            width=72,
             height=36,
             corner_radius=8,
-            fg_color="#232836",
-            hover_color="#2F3647",
+            fg_color=DARKROOM_SURFACE,
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            cursor="hand2",
             command=self.prev_photo,
         ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
             left_btns,
-            text="Next →",
-            width=84,
+            text="Next",
+            width=72,
             height=36,
             corner_radius=8,
-            fg_color="#232836",
-            hover_color="#2F3647",
+            fg_color=DARKROOM_SURFACE,
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            cursor="hand2",
             command=self.next_photo,
         ).pack(side="left")
 
         mid_btns = ctk.CTkFrame(bottom, fg_color="transparent")
-        mid_btns.pack(side="left", padx=18, pady=10)
+        mid_btns.grid(row=0, column=1, padx=6, pady=(10, 4))
         for key, cat in (("1", "bagus"), ("2", "ragu"), ("3", "kurang")):
+            st = PREVIEW_CAT_BTN[cat]
             ctk.CTkButton(
                 mid_btns,
-                text=f"[{key}]  {_CAT_LABEL[cat]}",
-                width=120,
+                text=f"[{key}] {_CAT_LABEL[cat]}",
+                width=112,
                 height=38,
-                corner_radius=9,
-                fg_color=_CAT_ACCENT[cat],
-                hover_color=_CAT_HOVER[cat],
-                font=ctk.CTkFont(size=13, weight="bold"),
+                corner_radius=8,
+                fg_color=st["fg"],
+                hover_color=st["hover"],
+                text_color=st["text"],
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                cursor="hand2",
                 command=lambda c=cat: self.assign_current(c),
-            ).pack(side="left", padx=5)
+            ).pack(side="left", padx=4)
 
         self.undo_btn = ctk.CTkButton(
             bottom,
-            text="↶ Undo (Z)",
-            width=102,
+            text="Undo (Z)",
+            width=96,
             height=36,
             corner_radius=8,
-            fg_color="#232836",
-            hover_color="#30384B",
+            fg_color=DARKROOM_SURFACE,
+            hover_color=DARKROOM_HOVER,
+            text_color=DARKROOM_TEXT,
+            border_width=1,
+            border_color=DARKROOM_BORDER,
+            cursor="hand2",
             state="disabled",
             command=self.undo_last_action,
         )
-        self.undo_btn.pack(side="right", padx=10, pady=10)
+        self.undo_btn.grid(row=0, column=2, padx=(6, 10), pady=(10, 4), sticky="e")
 
+        status_strip = ctk.CTkFrame(bottom, fg_color=DARKROOM_SURFACE, corner_radius=6)
+        status_strip.grid(row=1, column=0, columnspan=3, padx=10, pady=(2, 8), sticky="ew")
         self.status_label = ctk.CTkLabel(
-            bottom,
-            text="1=Bagus · 2=Ragu · 3=Kurang · +/-/0=Zoom · ←/→=Geser · Z=Undo · Esc=Tutup",
-            text_color="#8B94A6",
-            font=ctk.CTkFont(size=11),
+            status_strip,
+            text="Siap: tekan 1 (Bagus), 2 (Ragu), 3 (Kurang), atau ? untuk daftar shortcut.",
+            text_color=DARKROOM_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            anchor="w",
         )
-        self.status_label.pack(side="right", padx=8, pady=10)
+        self.status_label.pack(fill="x", padx=10, pady=4)
 
     def _bind_shortcuts(self) -> None:
-        self.bind("1", lambda _e: self.assign_current("bagus"))
-        self.bind("<KP_1>", lambda _e: self.assign_current("bagus"))
-        self.bind("2", lambda _e: self.assign_current("ragu"))
-        self.bind("<KP_2>", lambda _e: self.assign_current("ragu"))
-        self.bind("3", lambda _e: self.assign_current("kurang"))
-        self.bind("<KP_3>", lambda _e: self.assign_current("kurang"))
-        self.bind("<Left>", lambda _e: self.prev_photo())
-        self.bind("a", lambda _e: self.prev_photo())
-        self.bind("A", lambda _e: self.prev_photo())
-        self.bind("<Right>", lambda _e: self.next_photo())
-        self.bind("d", lambda _e: self.next_photo())
-        self.bind("D", lambda _e: self.next_photo())
-        self.bind("<space>", lambda _e: self.next_photo())
-        self.bind("+", lambda _e: self.zoom_in())
-        self.bind("=", lambda _e: self.zoom_in())
-        self.bind("<KP_Add>", lambda _e: self.zoom_in())
-        self.bind("-", lambda _e: self.zoom_out())
-        self.bind("<KP_Subtract>", lambda _e: self.zoom_out())
-        self.bind("0", lambda _e: self.reset_zoom())
-        self.bind("<KP_0>", lambda _e: self.reset_zoom())
-        self.bind("f", lambda _e: self.reset_zoom())
-        self.bind("F", lambda _e: self.reset_zoom())
-        self.bind("z", lambda _e: self.undo_last_action())
-        self.bind("Z", lambda _e: self.undo_last_action())
-        self.bind("<Control-z>", lambda _e: self.undo_last_action())
-        self.bind("<Control-Z>", lambda _e: self.undo_last_action())
-        self.bind("<Escape>", lambda _e: self._on_close())
+        def _bind_break(seq: str, fn: Callable[[], object]) -> None:
+            def _handler(_e: object) -> str:
+                fn()
+                return "break"
+
+            self.bind(seq, _handler)
+
+        _bind_break("1", lambda: self.assign_current("bagus"))
+        _bind_break("<KP_1>", lambda: self.assign_current("bagus"))
+        _bind_break("2", lambda: self.assign_current("ragu"))
+        _bind_break("<KP_2>", lambda: self.assign_current("ragu"))
+        _bind_break("3", lambda: self.assign_current("kurang"))
+        _bind_break("<KP_3>", lambda: self.assign_current("kurang"))
+        _bind_break("<Left>", self.prev_photo)
+        _bind_break("<Up>", self.prev_photo)
+        _bind_break("a", self.prev_photo)
+        _bind_break("A", self.prev_photo)
+        _bind_break("<Right>", self.next_photo)
+        _bind_break("<Down>", self.next_photo)
+        _bind_break("d", self.next_photo)
+        _bind_break("D", self.next_photo)
+        _bind_break("<space>", self.next_photo)
+        _bind_break("+", self.zoom_in)
+        _bind_break("=", self.zoom_in)
+        _bind_break("<KP_Add>", self.zoom_in)
+        _bind_break("-", self.zoom_out)
+        _bind_break("<KP_Subtract>", self.zoom_out)
+        _bind_break("0", self.reset_zoom)
+        _bind_break("<KP_0>", self.reset_zoom)
+        _bind_break("f", self.reset_zoom)
+        _bind_break("F", self.reset_zoom)
+        _bind_break("b", self.toggle_sidebar)
+        _bind_break("B", self.toggle_sidebar)
+        _bind_break("?", self.toggle_help_bar)
+        _bind_break("h", self.toggle_help_bar)
+        _bind_break("H", self.toggle_help_bar)
+        _bind_break("z", self.undo_last_action)
+        _bind_break("Z", self.undo_last_action)
+        _bind_break("<Control-z>", self.undo_last_action)
+        _bind_break("<Control-Z>", self.undo_last_action)
+        self.bind("<Escape>", lambda _e: self._handle_escape())
+
+    def _handle_escape(self) -> None:
+        if self._help_visible:
+            self.toggle_help_bar()
+        else:
+            self._on_close()
+
+    def _on_window_configure(self, event: object) -> None:
+        if getattr(event, "widget", None) is not self or self._closed:
+            return
+        if self._win_resize_after_id is not None:
+            self.after_cancel(self._win_resize_after_id)
+        width = int(getattr(event, "width", self.winfo_width()))
+        self._win_resize_after_id = self.after(90, lambda w=width: self._apply_responsive_chrome(w))
+
+    def _apply_responsive_chrome(self, width: int) -> None:
+        self._win_resize_after_id = None
+        if self._closed:
+            return
+        narrow = width < SIDEBAR_AUTO_COLLAPSE_WIDTH
+        if narrow != self._auto_collapsed_zone:
+            self._auto_collapsed_zone = narrow
+            self._set_sidebar_visible(not narrow)
+
+    def _set_sidebar_visible(self, visible: bool) -> None:
+        self._sidebar_visible = visible
+        if visible:
+            self._list_frame.grid(row=1, column=0, padx=(12, 6), pady=2, sticky="nsew")
+            self._viewer_frame.grid(row=1, column=1, columnspan=1, padx=(6, 12), pady=2, sticky="nsew")
+            self.sidebar_btn.configure(fg_color=DARKROOM_HOVER)
+        else:
+            self._list_frame.grid_forget()
+            self._viewer_frame.grid(row=1, column=0, columnspan=2, padx=12, pady=2, sticky="nsew")
+            self.sidebar_btn.configure(fg_color=DARKROOM_SURFACE)
+
+    def toggle_sidebar(self) -> None:
+        self._set_sidebar_visible(not self._sidebar_visible)
+
+    def toggle_help_bar(self) -> None:
+        self._help_visible = not self._help_visible
+        if self._help_visible:
+            self._help_bar.grid(row=2, column=0, columnspan=2, padx=12, pady=(4, 0), sticky="ew")
+            self.help_btn.configure(fg_color=DARKROOM_HOVER)
+        else:
+            self._help_bar.grid_forget()
+            self.help_btn.configure(fg_color=DARKROOM_SURFACE)
 
     def _update_zoom_ui(self) -> None:
         if self._zoom <= 1.01:
@@ -488,7 +687,7 @@ class PreviewWindow(ctk.CTkToplevel):
         if self._zoom > 1.2:
             self.reset_zoom()
         else:
-            self._set_zoom(2.5, anchor_x=anchor_x, anchor_y=anchor_y, fast=False)
+            self._set_zoom(2.0, anchor_x=anchor_x, anchor_y=anchor_y, fast=False)
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
         factor = ZOOM_STEP if event.delta > 0 else (1.0 / ZOOM_STEP)
@@ -525,14 +724,15 @@ class PreviewWindow(ctk.CTkToplevel):
         counts = count_category_units(self.output_dir)
         for cat in ("bagus", "ragu", "kurang"):
             active = cat == self.current_category
-            fg = _CAT_ACCENT[cat] if active else "#232836"
-            hover = _CAT_HOVER[cat] if active else "#2E3547"
+            st = PREVIEW_CAT_BTN[cat]
             self._tab_btns[cat].configure(
-                text=f"{_CAT_LABEL[cat]}  ({counts[cat]:,})",
-                fg_color=fg,
-                hover_color=hover,
-                text_color="#FFFFFF" if active else "#CBD5E1",
-                font=ctk.CTkFont(size=12, weight="bold" if active else "normal"),
+                text=f"{_CAT_LABEL[cat]} ({counts[cat]:,})",
+                fg_color=st["fg"] if active else DARKROOM_SURFACE,
+                hover_color=st["hover"] if active else DARKROOM_HOVER,
+                text_color=st["text"] if active else DARKROOM_TEXT,
+                border_width=0 if active else 1,
+                border_color=DARKROOM_BORDER,
+                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold" if active else "normal"),
             )
         if self._on_counts_changed is not None:
             self._on_counts_changed(counts)
@@ -553,7 +753,7 @@ class PreviewWindow(ctk.CTkToplevel):
     def _rebuild_listbox(self) -> None:
         self.listbox.delete(0, tk.END)
         for u in self._units:
-            suffix = "  [+]" if len(u.all_paths) > 1 else ""
+            suffix = " [+]" if len(u.all_paths) > 1 else ""
             self.listbox.insert(tk.END, f" {u.primary_path.name}{suffix}")
 
     def _select_current(self) -> None:
@@ -591,63 +791,104 @@ class PreviewWindow(ctk.CTkToplevel):
         self._pan_y = 0.0
         self._update_zoom_ui()
         self.canvas.delete("all")
-        cw = max(200, self.canvas.winfo_width())
+        cw = max(240, self.canvas.winfo_width())
         ch = max(200, self.canvas.winfo_height())
         self.canvas.create_text(
             cw // 2,
-            ch // 2,
+            ch // 2 - 12,
             text=f"Folder {_CAT_LABEL[self.current_category]} kosong.",
-            fill="#8B94A6",
-            font=("Segoe UI", 14),
+            fill=DARKROOM_TEXT,
+            font=("Segoe UI", 14, "bold"),
         )
-        self.info_label.configure(text=f"{_CAT_LABEL[self.current_category]} — 0 foto")
+        self.canvas.create_text(
+            cw // 2,
+            ch // 2 + 16,
+            text="Pilih tab kategori lain di atas atau tekan Esc untuk kembali.",
+            fill=DARKROOM_MUTED,
+            font=("Segoe UI", 11),
+        )
+        self.info_label.configure(text=f"{_CAT_LABEL[self.current_category]}: 0 foto")
+        self.unit_label.configure(text="")
         self.reason_bar.configure(text="")
 
     def _load_pil(self, path: Path) -> Image.Image:
-        cached = self._img_cache.get(path)
-        if cached is not None:
-            self._img_cache.move_to_end(path)
-            return cached
-        # 2048px keeps focus/eye inspection crisp even at 250%-400% zoom
+        with self._cache_lock:
+            cached = self._img_cache.get(path)
+            if cached is not None:
+                self._img_cache.move_to_end(path)
+                return cached
         loaded = load_preview(path, max_edge=2048)
         rgb = cv2.cvtColor(loaded.bgr, cv2.COLOR_BGR2RGB)
         pil_img = Image.fromarray(rgb)
-        self._img_cache[path] = pil_img
-        while len(self._img_cache) > self._max_cache:
-            self._img_cache.popitem(last=False)
+        with self._cache_lock:
+            self._img_cache[path] = pil_img
+            while len(self._img_cache) > self._max_cache:
+                self._img_cache.popitem(last=False)
         return pil_img
 
+    def _cancel_pending_loads(self) -> None:
+        for attr in ("_load_after_id", "_prefetch_after_id"):
+            after_id = getattr(self, attr)
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
     def _load_and_display(self, unit: PhotoUnit) -> None:
+        self._cancel_pending_loads()
         self._render_token += 1
         token = self._render_token
-        files_text = ", ".join(p.name for p in unit.all_paths)
-        self.info_label.configure(
-            text=f"{unit.primary_path.name}   ·   {self._index + 1:,} / {len(self._units):,}"
-        )
+        files_text = " + ".join(p.name for p in unit.all_paths)
+        short_name = truncate_filename(unit.primary_path.name, 42)
+        self.info_label.configure(text=f"{short_name}   ({self._index + 1:,} / {len(self._units):,})")
+        self.unit_label.configure(text=truncate_filename(files_text, 34) if len(unit.all_paths) > 1 else "")
+
         reason = (
             self._reasons.get(unit.primary_path.name.lower())
             or self._reasons.get(unit.analysis_path.name.lower())
             or ""
         )
-        reason_txt = f"Alasan: {reason}   ·   Unit: {files_text}" if reason else f"Unit: {files_text}"
-        self.reason_bar.configure(text=reason_txt)
+        self.reason_bar.configure(text=f"Alasan: {reason}" if reason else "Tidak ada catatan alasan di log CSV.")
 
-        cached = self._img_cache.get(unit.analysis_path)
+        with self._cache_lock:
+            cached = self._img_cache.get(unit.analysis_path)
+            if cached is not None:
+                self._img_cache.move_to_end(unit.analysis_path)
         if cached is not None:
-            self._img_cache.move_to_end(unit.analysis_path)
             self._current_pil = cached
-            self._draw_current_image(fast=False)
-            self._prefetch_neighbors()
+            self._draw_current_image(fast=True)
+            self._schedule_hq_redraw()
+            self._schedule_prefetch(token)
             return
 
         self.canvas.delete("all")
-        cw = max(200, self.canvas.winfo_width())
+        cw = max(240, self.canvas.winfo_width())
         ch = max(200, self.canvas.winfo_height())
-        self.canvas.create_text(cw // 2, ch // 2, text="Memuat preview...", fill="#9AA3B2", font=("Segoe UI", 13))
+        self.canvas.create_text(
+            cw // 2,
+            ch // 2,
+            text=f"Memuat preview {truncate_filename(unit.primary_path.name, 36)}...",
+            fill=DARKROOM_MUTED,
+            font=("Segoe UI", 12),
+        )
+
+        target_path = unit.analysis_path
+        self._load_after_id = self.after(
+            35, lambda t=token, p=target_path: self._submit_foreground_load(t, p)
+        )
+
+    def _submit_foreground_load(self, token: int, path: Path) -> None:
+        self._load_after_id = None
+        if self._closed or token != self._render_token:
+            return
 
         def _job() -> None:
+            if self._closed or token != self._render_token:
+                return
             try:
-                pil_img = self._load_pil(unit.analysis_path)
+                pil_img = self._load_pil(path)
                 err = None
             except LoadError as exc:
                 pil_img = None
@@ -655,7 +896,7 @@ class PreviewWindow(ctk.CTkToplevel):
             except Exception as exc:
                 pil_img = None
                 err = str(exc)
-            if not self._closed:
+            if not self._closed and token == self._render_token:
                 self._img_queue.put((token, pil_img, err))
 
         self._loader_pool.submit(_job)
@@ -678,34 +919,56 @@ class PreviewWindow(ctk.CTkToplevel):
         if pil_img is None:
             self._current_pil = None
             self.canvas.delete("all")
-            cw = max(200, self.canvas.winfo_width())
+            cw = max(240, self.canvas.winfo_width())
             ch = max(200, self.canvas.winfo_height())
             self.canvas.create_text(
                 cw // 2,
-                ch // 2,
-                text=f"Gagal memuat preview:\n{err or 'File rusak'}",
+                ch // 2 - 14,
+                text="Gagal memuat preview",
                 fill="#F87171",
-                font=("Segoe UI", 12),
+                font=("Segoe UI", 13, "bold"),
+            )
+            self.canvas.create_text(
+                cw // 2,
+                ch // 2 + 16,
+                text=f"{err or 'File tidak dapat dibaca.'}\nGunakan tombol 1 / 2 / 3 untuk memindahkan atau Buka Folder untuk cek file asli.",
+                fill=DARKROOM_MUTED,
+                font=("Segoe UI", 11),
                 justify="center",
             )
             return
         self._current_pil = pil_img
-        self._draw_current_image(fast=False)
-        self._prefetch_neighbors()
+        self._draw_current_image(fast=True)
+        self._schedule_hq_redraw()
+        self._schedule_prefetch(token)
 
-    def _prefetch_neighbors(self) -> None:
-        if self._closed or not self._units:
+    def _schedule_prefetch(self, token: int) -> None:
+        if self._prefetch_after_id is not None:
+            try:
+                self.after_cancel(self._prefetch_after_id)
+            except Exception:
+                pass
+        self._prefetch_after_id = self.after(80, lambda t=token: self._prefetch_neighbors(t))
+
+    def _prefetch_neighbors(self, token: int) -> None:
+        self._prefetch_after_id = None
+        if self._closed or not self._units or token != self._render_token:
             return
-        for offset in (1, 2):
+        for offset in (1, 2, -1):
             nxt = self._index + offset
             if 0 <= nxt < len(self._units):
                 path = self._units[nxt].analysis_path
-                if path not in self._img_cache:
-                    self._loader_pool.submit(self._safe_prefetch, path)
+                with self._cache_lock:
+                    already = path in self._img_cache
+                if not already:
+                    self._loader_pool.submit(self._safe_prefetch, path, token)
 
-    def _safe_prefetch(self, path: Path) -> None:
-        if self._closed or path in self._img_cache:
+    def _safe_prefetch(self, path: Path, token: int) -> None:
+        if self._closed or token != self._render_token:
             return
+        with self._cache_lock:
+            if path in self._img_cache:
+                return
         try:
             self._load_pil(path)
         except Exception:
@@ -717,7 +980,7 @@ class PreviewWindow(ctk.CTkToplevel):
         cw = self.canvas.winfo_width()
         ch = self.canvas.winfo_height()
         if cw < 20 or ch < 20:
-            cw, ch = 880, 580
+            cw, ch = 840, 560
         iw, ih = self._current_pil.size
         pad = 12 if self._zoom <= 1.01 else 0
         crop_box, dst_size, px, py = compute_zoom_crop(
@@ -733,6 +996,11 @@ class PreviewWindow(ctk.CTkToplevel):
         self.canvas.create_image(cw // 2, ch // 2, image=self._tk_image, anchor="center")
 
     def _on_canvas_resize(self, _event: object) -> None:
+        cw = self.canvas.winfo_width()
+        if cw < 560:
+            self.zoom_hint.grid_remove()
+        else:
+            self.zoom_hint.grid(row=0, column=1, padx=(6, 10), pady=6, sticky="e")
         if self._resize_after_id is not None:
             self.after_cancel(self._resize_after_id)
         self._resize_after_id = self.after(70, lambda: self._draw_current_image(fast=False))
@@ -763,16 +1031,21 @@ class PreviewWindow(ctk.CTkToplevel):
         try:
             rec = reassign_unit(unit, self.current_category, target, self.output_dir)
         except OSError as exc:
-            messagebox.showerror("Gagal Memindahkan", f"Tidak bisa memindahkan {unit.primary_path.name}:\n{exc}", parent=self)
+            messagebox.showerror(
+                "Gagal Memindahkan",
+                f"Tidak bisa memindahkan {unit.primary_path.name}:\n{exc}",
+                parent=self,
+            )
             return
 
         if rec is None:
             return
 
-        self._img_cache.pop(unit.analysis_path, None)
+        with self._cache_lock:
+            self._img_cache.pop(unit.analysis_path, None)
         self._undo_stack.append(rec)
         self.undo_btn.configure(state="normal")
-        self.status_label.configure(text=f"Dipindah: {rec.unit_name}  →  {_CAT_LABEL[target]}")
+        self.status_label.configure(text=f"Dipindah ke {_CAT_LABEL[target]}: {rec.unit_name}")
 
         self._units.pop(self._index)
         self.listbox.delete(self._index)
@@ -817,5 +1090,12 @@ class PreviewWindow(ctk.CTkToplevel):
         if self._closed:
             return
         self._closed = True
+        self._cancel_pending_loads()
+        for after_id in (self._resize_after_id, self._win_resize_after_id, self._hq_after_id):
+            if after_id is not None:
+                try:
+                    self.after_cancel(after_id)
+                except Exception:
+                    pass
         self._loader_pool.shutdown(wait=False, cancel_futures=True)
         self.destroy()

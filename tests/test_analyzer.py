@@ -120,3 +120,57 @@ def test_yunet_loads_from_non_ascii_path(tmp_path: Path):
     detector = _get_yunet(dst_model)
     assert detector is not None
 
+
+def test_analyze_unit_skips_disabled_stages_and_encodes_thumb(tmp_path: Path, make_sharp_image, save_jpg):
+    from io import BytesIO
+    from PIL import Image
+    from sortir_foto.pipeline import _init_worker_process
+
+    img_path = tmp_path / "sample.jpg"
+    save_jpg(make_sharp_image(800, 600, seed=7), img_path)
+    unit = PhotoUnit("u1", img_path, img_path, (img_path,), False, "sample", tmp_path)
+
+    # All optional checks off -> must skip face detector, landmarker, shaky, dhash
+    with patch("sortir_foto.analyzer._detect_raw_faces") as m_face, \
+         patch("sortir_foto.analyzer._measure_eye_blink_and_pose") as m_lm, \
+         patch("sortir_foto.analyzer.measure_shaky") as m_shaky, \
+         patch("sortir_foto.analyzer.compute_dhash") as m_dhash:
+        res = analyze_unit(
+            unit,
+            check_face=False,
+            require_face=False,
+            check_closed_eyes=False,
+            check_blur=True,
+            check_shaky=False,
+            check_duplicate=False,
+            make_thumb=True,
+        )
+        m_face.assert_not_called()
+        m_lm.assert_not_called()
+        m_shaky.assert_not_called()
+        m_dhash.assert_not_called()
+    assert res.blur_score > 0.0
+    assert res.thumb_jpeg is not None
+    with Image.open(BytesIO(res.thumb_jpeg)) as im:
+        assert max(im.size) <= 160
+
+    # require_face=True only (check_face=False, check_closed_eyes=False) -> runs YuNet, skips MediaPipe
+    with patch("sortir_foto.analyzer._detect_raw_faces", return_value=[(300, 200, 120, 120, 0.9, 0.1)]) as m_face, \
+         patch("sortir_foto.analyzer._measure_eye_blink_and_pose") as m_lm:
+        res_req = analyze_unit(
+            unit,
+            check_face=False,
+            require_face=True,
+            check_closed_eyes=False,
+            check_blur=False,
+            check_shaky=False,
+            check_duplicate=False,
+        )
+        m_face.assert_called_once()
+        m_lm.assert_not_called()
+    assert res_req.face.count == 1
+
+    # Worker initializer caps OpenCV threads cleanly
+    _init_worker_process()
+    assert cv2.getNumThreads() == 1
+

@@ -198,6 +198,7 @@ class AnalysisResult:
     face: FaceMetrics
     load_error: str | None = None
     center_dhash: int = 0
+    thumb_jpeg: bytes | None = None
 
 
 @dataclass(frozen=True)

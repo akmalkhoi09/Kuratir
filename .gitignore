@@ -9,6 +9,7 @@ __pycache__/
 build/
 dist/
 *.spec
+installer/*redist*.exe
 
 # Local agent / tool scratch
 .superpowers/
