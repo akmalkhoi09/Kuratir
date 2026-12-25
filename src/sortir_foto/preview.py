@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 import queue
 import threading
 import tkinter as tk
@@ -14,7 +13,7 @@ import customtkinter as ctk
 import cv2
 from PIL import Image, ImageTk
 
-from sortir_foto.config import Category, PhotoUnit
+from sortir_foto.config import Category, PhotoUnit, open_in_file_manager
 from sortir_foto.loader import LoadError, load_preview
 from sortir_foto.reviewer import (
     ReassignRecord,
@@ -34,8 +33,10 @@ from sortir_foto.theme import (
     DARKROOM_MUTED,
     DARKROOM_SURFACE,
     DARKROOM_TEXT,
+    MONO_FONT,
     PREVIEW_CAT_BTN,
     SIDEBAR_AUTO_COLLAPSE_WIDTH,
+    UI_FONT,
     apply_window_icon,
     truncate_filename,
 )
@@ -193,7 +194,7 @@ class PreviewWindow(ctk.CTkToplevel):
             text_color=DARKROOM_TEXT,
             border_width=1,
             border_color=DARKROOM_BORDER,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             cursor="hand2",
             command=self.toggle_sidebar,
         )
@@ -234,7 +235,7 @@ class PreviewWindow(ctk.CTkToplevel):
             fg_color="transparent",
             hover_color=DARKROOM_HOVER,
             text_color=DARKROOM_TEXT,
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=15, weight="bold"),
             cursor="hand2",
             command=self.zoom_out,
         ).pack(side="left", padx=(3, 1), pady=2)
@@ -248,7 +249,7 @@ class PreviewWindow(ctk.CTkToplevel):
             fg_color="transparent",
             hover_color=DARKROOM_HOVER,
             text_color=DARKROOM_TEXT,
-            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            font=ctk.CTkFont(family=MONO_FONT, size=11, weight="bold"),
             cursor="hand2",
             command=self.reset_zoom,
         )
@@ -263,7 +264,7 @@ class PreviewWindow(ctk.CTkToplevel):
             fg_color="transparent",
             hover_color=DARKROOM_HOVER,
             text_color=DARKROOM_TEXT,
-            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=15, weight="bold"),
             cursor="hand2",
             command=self.zoom_in,
         ).pack(side="left", padx=(1, 2), pady=2)
@@ -277,7 +278,7 @@ class PreviewWindow(ctk.CTkToplevel):
             fg_color=DARKROOM_HOVER,
             hover_color=DARKROOM_BORDER_STRONG,
             text_color=DARKROOM_TEXT,
-            font=ctk.CTkFont(family="Consolas", size=11, weight="bold"),
+            font=ctk.CTkFont(family=MONO_FONT, size=11, weight="bold"),
             cursor="hand2",
             command=self.toggle_focus_zoom,
         ).pack(side="left", padx=(2, 4), pady=2)
@@ -293,7 +294,7 @@ class PreviewWindow(ctk.CTkToplevel):
             text_color=DARKROOM_TEXT,
             border_width=1,
             border_color=DARKROOM_BORDER,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             cursor="hand2",
             command=self._open_current_folder,
         )
@@ -310,7 +311,7 @@ class PreviewWindow(ctk.CTkToplevel):
             text_color=DARKROOM_TEXT,
             border_width=1,
             border_color=DARKROOM_BORDER,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=13, weight="bold"),
             cursor="hand2",
             command=self.toggle_help_bar,
         )
@@ -333,7 +334,7 @@ class PreviewWindow(ctk.CTkToplevel):
         ctk.CTkLabel(
             self._list_frame,
             text="Daftar Foto",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             text_color=DARKROOM_MUTED,
             anchor="w",
         ).grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="ew")
@@ -347,7 +348,7 @@ class PreviewWindow(ctk.CTkToplevel):
             borderwidth=0,
             highlightthickness=0,
             activestyle="none",
-            font=("Segoe UI", 10),
+            font=(UI_FONT, 10),
             exportselection=False,
         )
         self.listbox.grid(row=1, column=0, sticky="nsew", padx=(8, 0), pady=(2, 10))
@@ -384,7 +385,7 @@ class PreviewWindow(ctk.CTkToplevel):
         self.info_label = ctk.CTkLabel(
             file_bar,
             text="",
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             text_color=DARKROOM_TEXT,
             anchor="w",
         )
@@ -393,7 +394,7 @@ class PreviewWindow(ctk.CTkToplevel):
         self.unit_label = ctk.CTkLabel(
             file_bar,
             text="",
-            font=ctk.CTkFont(family="Consolas", size=11),
+            font=ctk.CTkFont(family=MONO_FONT, size=11),
             text_color=DARKROOM_MUTED,
             anchor="e",
         )
@@ -408,6 +409,8 @@ class PreviewWindow(ctk.CTkToplevel):
         self.canvas.grid(row=1, column=0, sticky="nsew", padx=8, pady=4)
         self.canvas.bind("<Configure>", self._on_canvas_resize)
         self.canvas.bind("<MouseWheel>", self._on_mouse_wheel)
+        self.canvas.bind("<Button-4>", self._on_mouse_wheel)
+        self.canvas.bind("<Button-5>", self._on_mouse_wheel)
         self.canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.canvas.bind("<B1-Motion>", self._on_drag_move)
         self.canvas.bind("<ButtonRelease-1>", self._on_drag_end)
@@ -422,7 +425,7 @@ class PreviewWindow(ctk.CTkToplevel):
             meta_bar,
             text="",
             text_color=DARKROOM_TEXT,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             anchor="w",
             justify="left",
         )
@@ -432,7 +435,7 @@ class PreviewWindow(ctk.CTkToplevel):
             meta_bar,
             text="Scroll: Zoom · Drag: Geser · 2x Klik: 200%",
             text_color=DARKROOM_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             anchor="e",
         )
         self.zoom_hint.grid(row=0, column=1, padx=(6, 10), pady=6, sticky="e")
@@ -448,7 +451,7 @@ class PreviewWindow(ctk.CTkToplevel):
         ctk.CTkLabel(
             self._help_bar,
             text="Shortcut:  1=Bagus · 2=Ragu · 3=Kurang · Panah / A / D / Spasi=Geser · +/-/0/F=Zoom · B=Daftar · Z=Undo · ?=Bantuan · Esc=Tutup",
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             text_color=DARKROOM_TEXT,
             justify="left",
             wraplength=920,
@@ -509,7 +512,7 @@ class PreviewWindow(ctk.CTkToplevel):
                 fg_color=st["fg"],
                 hover_color=st["hover"],
                 text_color=st["text"],
-                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+                font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
                 cursor="hand2",
                 command=lambda c=cat: self.assign_current(c),
             ).pack(side="left", padx=4)
@@ -537,7 +540,7 @@ class PreviewWindow(ctk.CTkToplevel):
             status_strip,
             text="Siap: tekan 1 (Bagus), 2 (Ragu), 3 (Kurang), atau ? untuk daftar shortcut.",
             text_color=DARKROOM_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             anchor="w",
         )
         self.status_label.pack(fill="x", padx=10, pady=4)
@@ -690,7 +693,14 @@ class PreviewWindow(ctk.CTkToplevel):
             self._set_zoom(2.0, anchor_x=anchor_x, anchor_y=anchor_y, fast=False)
 
     def _on_mouse_wheel(self, event: tk.Event) -> None:
-        factor = ZOOM_STEP if event.delta > 0 else (1.0 / ZOOM_STEP)
+        num = getattr(event, "num", None)
+        delta = getattr(event, "delta", 0)
+        if num == 4 or delta > 0:
+            factor = ZOOM_STEP
+        elif num == 5 or delta < 0:
+            factor = 1.0 / ZOOM_STEP
+        else:
+            return
         self._set_zoom(self._zoom * factor, anchor_x=float(event.x), anchor_y=float(event.y), fast=True)
 
     def _on_double_click(self, event: tk.Event) -> None:
@@ -732,7 +742,7 @@ class PreviewWindow(ctk.CTkToplevel):
                 text_color=st["text"] if active else DARKROOM_TEXT,
                 border_width=0 if active else 1,
                 border_color=DARKROOM_BORDER,
-                font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold" if active else "normal"),
+                font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold" if active else "normal"),
             )
         if self._on_counts_changed is not None:
             self._on_counts_changed(counts)
@@ -798,14 +808,14 @@ class PreviewWindow(ctk.CTkToplevel):
             ch // 2 - 12,
             text=f"Folder {_CAT_LABEL[self.current_category]} kosong.",
             fill=DARKROOM_TEXT,
-            font=("Segoe UI", 14, "bold"),
+            font=(UI_FONT, 14, "bold"),
         )
         self.canvas.create_text(
             cw // 2,
             ch // 2 + 16,
             text="Pilih tab kategori lain di atas atau tekan Esc untuk kembali.",
             fill=DARKROOM_MUTED,
-            font=("Segoe UI", 11),
+            font=(UI_FONT, 11),
         )
         self.info_label.configure(text=f"{_CAT_LABEL[self.current_category]}: 0 foto")
         self.unit_label.configure(text="")
@@ -871,7 +881,7 @@ class PreviewWindow(ctk.CTkToplevel):
             ch // 2,
             text=f"Memuat preview {truncate_filename(unit.primary_path.name, 36)}...",
             fill=DARKROOM_MUTED,
-            font=("Segoe UI", 12),
+            font=(UI_FONT, 12),
         )
 
         target_path = unit.analysis_path
@@ -926,14 +936,14 @@ class PreviewWindow(ctk.CTkToplevel):
                 ch // 2 - 14,
                 text="Gagal memuat preview",
                 fill="#F87171",
-                font=("Segoe UI", 13, "bold"),
+                font=(UI_FONT, 13, "bold"),
             )
             self.canvas.create_text(
                 cw // 2,
                 ch // 2 + 16,
                 text=f"{err or 'File tidak dapat dibaca.'}\nGunakan tombol 1 / 2 / 3 untuk memindahkan atau Buka Folder untuk cek file asli.",
                 fill=DARKROOM_MUTED,
-                font=("Segoe UI", 11),
+                font=(UI_FONT, 11),
                 justify="center",
             )
             return
@@ -1084,7 +1094,7 @@ class PreviewWindow(ctk.CTkToplevel):
     def _open_current_folder(self) -> None:
         target = self.output_dir / self.current_category
         if target.is_dir():
-            os.startfile(str(target))
+            open_in_file_manager(target)
 
     def _on_close(self) -> None:
         if self._closed:

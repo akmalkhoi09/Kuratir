@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -144,6 +146,33 @@ def default_worker_count() -> int:
 def resource_path(relative: str) -> Path:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
     return base / relative
+
+
+def app_data_dir(
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    plat = platform or sys.platform
+    env_map = os.environ if env is None else env
+    home_dir = Path.home() if home is None else home
+    if plat == "win32":
+        return Path(env_map.get("LOCALAPPDATA") or str(home_dir)) / "SortirFoto"
+    if plat == "darwin":
+        return home_dir / "Library" / "Application Support" / "Kuratir"
+    xdg = env_map.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg) if xdg else (home_dir / ".local" / "share")
+    return base / "kuratir"
+
+
+def open_in_file_manager(target: Path, platform: str | None = None) -> None:
+    plat = platform or sys.platform
+    if plat == "win32":
+        os.startfile(str(target))
+    elif plat == "darwin":
+        subprocess.Popen(["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target)])
 
 
 @dataclass(frozen=True)

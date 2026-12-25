@@ -1,6 +1,21 @@
 from __future__ import annotations
 
+import sys
+import tkinter as tk
+
 from sortir_foto.config import Category, resource_path
+
+
+def platform_fonts(platform: str | None = None) -> tuple[str, str]:
+    plat = platform or sys.platform
+    if plat == "win32":
+        return ("Segoe UI", "Consolas")
+    if plat == "darwin":
+        return ("Helvetica Neue", "Menlo")
+    return ("DejaVu Sans", "DejaVu Sans Mono")
+
+
+UI_FONT, MONO_FONT = platform_fonts()
 
 # Studio Darkroom color tokens: (light_mode, dark_mode)
 BG_APP: tuple[str, str] = ("#F4F3F0", "#121316")
@@ -142,11 +157,22 @@ def truncate_filename(name: str, max_chars: int = 38) -> str:
 
 
 def apply_window_icon(window: object) -> None:
-    """Apply Kuratir .ico to a Tk/CTk window if present."""
-    ico_path = resource_path("assets/kuratir_icon.ico")
-    if not ico_path.is_file():
+    """Apply Kuratir icon to a Tk/CTk window on Windows (.ico) and Unix (.png)."""
+    if sys.platform == "win32":
+        ico_path = resource_path("assets/kuratir_icon.ico")
+        if not ico_path.is_file():
+            return
+        try:
+            window.iconbitmap(str(ico_path))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        return
+    png_path = resource_path("assets/kuratir_icon.png")
+    if not png_path.is_file():
         return
     try:
-        window.iconbitmap(str(ico_path))  # type: ignore[attr-defined]
+        photo = tk.PhotoImage(file=str(png_path))
+        setattr(window, "_kuratir_icon_photo", photo)
+        window.iconphoto(True, photo)  # type: ignore[attr-defined]
     except Exception:
         pass

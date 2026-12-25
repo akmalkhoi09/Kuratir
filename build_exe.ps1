@@ -7,7 +7,7 @@ Set-Location $PSScriptRoot
 
 $py = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path $py)) {
-    Write-Error ".venv tidak ditemukan di $PSScriptRoot"
+    $py = (Get-Command python -ErrorAction Stop).Source
 }
 
 $env:PYTHONPATH = Join-Path $PSScriptRoot "src"

@@ -60,6 +60,8 @@ def scan_photos(
         )
 
         for fname in filenames:
+            if fname.startswith("."):
+                continue
             ext = Path(fname).suffix.lower()
             if ext in RAW_EXTENSIONS:
                 kind = "raw"

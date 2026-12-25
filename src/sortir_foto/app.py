@@ -25,6 +25,7 @@ from sortir_foto.config import (
     SessionSummary,
     SortConfig,
     UndoSummary,
+    open_in_file_manager,
     resource_path,
 )
 from sortir_foto.loader import load_preview
@@ -56,6 +57,7 @@ from sortir_foto.theme import (
     GALLERY_THUMB_MAX_H,
     GALLERY_THUMB_MAX_W,
     LEFT_RAIL_WIDTH,
+    MONO_FONT,
     PREVIEW_CAT_BTN,
     SEG_SELECTED,
     SEG_SELECTED_HOVER,
@@ -64,6 +66,7 @@ from sortir_foto.theme import (
     TEXT_SECONDARY,
     THUMB_MAX_H,
     THUMB_MAX_W,
+    UI_FONT,
     apply_window_icon,
     compute_category_shares,
     criteria_column_count,
@@ -246,7 +249,7 @@ class SortirFotoApp(ctk.CTk):
         return self._tk_label(
             parent,
             text=text,
-            font=("Segoe UI", 11, "bold"),
+            font=(UI_FONT, 11, "bold"),
             fg_pair=TEXT_PRIMARY,
             bg_pair=BG_CARD,
             anchor="w",
@@ -289,7 +292,7 @@ class SortirFotoApp(ctk.CTk):
         self._tk_label(
             title_row,
             text="Kuratir",
-            font=("Segoe UI", 16, "bold"),
+            font=(UI_FONT, 16, "bold"),
             fg_pair=TEXT_PRIMARY,
             bg_pair=BG_CARD,
         ).pack(side="left")
@@ -297,7 +300,7 @@ class SortirFotoApp(ctk.CTk):
         self.version_label = self._tk_label(
             title_row,
             text=f"v{__version__}",
-            font=("Consolas", 9),
+            font=(MONO_FONT, 9),
             fg_pair=TEXT_MUTED,
             bg_pair=BG_CARD,
         )
@@ -306,7 +309,7 @@ class SortirFotoApp(ctk.CTk):
         self._tk_label(
             text_col,
             text="Sortir foto RAW dan JPG",
-            font=("Segoe UI", 9),
+            font=(UI_FONT, 9),
             fg_pair=TEXT_SECONDARY,
             bg_pair=BG_CARD,
         ).pack(anchor="w", pady=(1, 0))
@@ -359,7 +362,7 @@ class SortirFotoApp(ctk.CTk):
         self._tk_label(
             folder_frame,
             text="Folder Foto",
-            font=("Segoe UI", 9, "bold"),
+            font=(UI_FONT, 9, "bold"),
             fg_pair=TEXT_PRIMARY,
             bg_pair=BG_CARD,
         ).grid(row=1, column=0, columnspan=2, padx=16, pady=(0, 3), sticky="w")
@@ -400,7 +403,7 @@ class SortirFotoApp(ctk.CTk):
             folder_frame,
             text="Sertakan subfolder di dalamnya",
             variable=self.subfolder_var,
-            font=ctk.CTkFont(family="Segoe UI", size=12),
+            font=ctk.CTkFont(family=UI_FONT, size=12),
             text_color=TEXT_SECONDARY,
             bg_color=BG_CARD,
             progress_color=ACCENT_PRIMARY,
@@ -410,7 +413,7 @@ class SortirFotoApp(ctk.CTk):
         self._tk_label(
             folder_frame,
             text="Lokasi Hasil Sortir",
-            font=("Segoe UI", 9, "bold"),
+            font=(UI_FONT, 9, "bold"),
             fg_pair=TEXT_PRIMARY,
             bg_pair=BG_CARD,
         ).grid(row=4, column=0, columnspan=2, padx=16, pady=(2, 4), sticky="w")
@@ -516,7 +519,7 @@ class SortirFotoApp(ctk.CTk):
         self._tk_label(
             opt_frame,
             text="Sensitivitas",
-            font=("Segoe UI", 9, "bold"),
+            font=(UI_FONT, 9, "bold"),
             fg_pair=TEXT_PRIMARY,
             bg_pair=BG_CARD,
         ).grid(row=2, column=0, padx=16, pady=(2, 4), sticky="w")
@@ -542,7 +545,7 @@ class SortirFotoApp(ctk.CTk):
         self.sens_desc = self._tk_label(
             opt_frame,
             text=_PRESET_DESC["Normal"],
-            font=("Segoe UI", 8),
+            font=(UI_FONT, 8),
             fg_pair=TEXT_SECONDARY,
             bg_pair=BG_CARD,
             anchor="w",
@@ -570,7 +573,7 @@ class SortirFotoApp(ctk.CTk):
             hover_color=ACCENT_HOVER,
             text_color=ACCENT_TEXT,
             text_color_disabled=TEXT_MUTED,
-            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=13, weight="bold"),
             cursor="hand2",
             command=self._start_sort,
         )
@@ -606,7 +609,7 @@ class SortirFotoApp(ctk.CTk):
             border_width=1,
             border_color=BORDER_STRONG,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=12, weight="bold"),
             cursor="hand2",
             state="disabled",
             command=self._start_undo,
@@ -635,7 +638,7 @@ class SortirFotoApp(ctk.CTk):
             bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_SECONDARY,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             cursor="hand2",
             command=self._clear_log,
         )
@@ -651,7 +654,7 @@ class SortirFotoApp(ctk.CTk):
             bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             cursor="hand2",
             command=self._toggle_log,
         )
@@ -676,7 +679,7 @@ class SortirFotoApp(ctk.CTk):
             highlightthickness=0,
             padx=8,
             pady=6,
-            font=("Consolas", 9),
+            font=(MONO_FONT, 9),
             state="disabled",
         )
         self._tk_theme(self.log_box, bg=BG_SUBTLE, fg=TEXT_PRIMARY, insertbackground=TEXT_PRIMARY)
@@ -699,7 +702,7 @@ class SortirFotoApp(ctk.CTk):
         self.phase_label = self._tk_label(
             top_prog,
             text="Siap menyortir foto.",
-            font=("Segoe UI", 10, "bold"),
+            font=(UI_FONT, 10, "bold"),
             fg_pair=TEXT_PRIMARY,
             bg_pair=BG_CARD,
             anchor="w",
@@ -711,7 +714,7 @@ class SortirFotoApp(ctk.CTk):
         self.speed_label = self._tk_label(
             top_prog,
             text="",
-            font=("Consolas", 9),
+            font=(MONO_FONT, 9),
             fg_pair=TEXT_SECONDARY,
             bg_pair=BG_CARD,
             anchor="e",
@@ -751,7 +754,7 @@ class SortirFotoApp(ctk.CTk):
         self._dist_label = self._tk_label(
             dist_row,
             text="",
-            font=("Segoe UI", 8),
+            font=(UI_FONT, 8),
             fg_pair=TEXT_SECONDARY,
             bg_pair=BG_CARD,
             anchor="w",
@@ -817,7 +820,7 @@ class SortirFotoApp(ctk.CTk):
             text_color=TEXT_PRIMARY,
             border_width=1,
             border_color=BORDER_SUBTLE,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
             cursor="hand2",
             command=lambda: self._open_preview(self._gallery_category),
         )
@@ -855,7 +858,7 @@ class SortirFotoApp(ctk.CTk):
             thumb_box,
             text="Memuat...",
             bg=DARKROOM_CANVAS,
-            font=("Segoe UI", 9),
+            font=(UI_FONT, 9),
             bd=0,
         )
         self._tk_theme(self._scan_thumb_label, fg=TEXT_MUTED)
@@ -864,7 +867,7 @@ class SortirFotoApp(ctk.CTk):
         self._scan_status_label = self._tk_label(
             center,
             text="Sedang dipindai",
-            font=("Segoe UI", 9),
+            font=(UI_FONT, 9),
             fg_pair=TEXT_SECONDARY,
             bg_pair=BG_CARD,
         )
@@ -873,7 +876,7 @@ class SortirFotoApp(ctk.CTk):
         self._scan_name_label = self._tk_label(
             center,
             text="",
-            font=("Consolas", 10, "bold"),
+            font=(MONO_FONT, 10, "bold"),
             fg_pair=TEXT_PRIMARY,
             bg_pair=BG_CARD,
         )
@@ -883,7 +886,7 @@ class SortirFotoApp(ctk.CTk):
             center,
             text="",
             bg_color=BG_CARD,
-            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
             corner_radius=6,
             padx=10,
             pady=3,
@@ -912,13 +915,13 @@ class SortirFotoApp(ctk.CTk):
             sticky="ew",
         )
 
-        lbl_title = tk.Label(card, text=title, font=("Segoe UI", 9, "bold"), bd=0, cursor="hand2")
+        lbl_title = tk.Label(card, text=title, font=(UI_FONT, 9, "bold"), bd=0, cursor="hand2")
         lbl_title.pack(pady=(10, 0))
 
-        val = tk.Label(card, text="0", font=("Segoe UI", 20, "bold"), bd=0, cursor="hand2")
+        val = tk.Label(card, text="0", font=(UI_FONT, 20, "bold"), bd=0, cursor="hand2")
         val.pack(pady=(0, 1))
 
-        hint = tk.Label(card, text="Belum ada hasil", font=("Segoe UI", 8), bd=0, cursor="hand2")
+        hint = tk.Label(card, text="Belum ada hasil", font=(UI_FONT, 8), bd=0, cursor="hand2")
         hint.pack(pady=(0, 10))
 
         info = {
@@ -1048,7 +1051,7 @@ class SortirFotoApp(ctk.CTk):
             bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
-            font=ctk.CTkFont(family="Segoe UI", size=11),
+            font=ctk.CTkFont(family=UI_FONT, size=11),
             cursor="hand2",
             state="disabled",
             command=lambda c=category: self._open_folder(c),
@@ -1229,7 +1232,7 @@ class SortirFotoApp(ctk.CTk):
             lbl1 = tk.Label(
                 empty,
                 text=headline,
-                font=("Segoe UI", 10, "bold"),
+                font=(UI_FONT, 10, "bold"),
                 fg=self._mode_color(TEXT_PRIMARY),
                 bg=self._mode_color(BG_SUBTLE),
             )
@@ -1237,7 +1240,7 @@ class SortirFotoApp(ctk.CTk):
             lbl2 = tk.Label(
                 empty,
                 text=detail,
-                font=("Segoe UI", 9),
+                font=(UI_FONT, 9),
                 fg=self._mode_color(TEXT_SECONDARY),
                 bg=self._mode_color(BG_SUBTLE),
             )
@@ -1296,7 +1299,7 @@ class SortirFotoApp(ctk.CTk):
                 text="...",
                 bg=DARKROOM_CANVAS,
                 fg=muted_fg,
-                font=("Segoe UI", 8),
+                font=(UI_FONT, 8),
                 bd=0,
                 cursor="hand2",
             )
@@ -1307,7 +1310,7 @@ class SortirFotoApp(ctk.CTk):
             name_lbl = tk.Label(
                 tile,
                 text=truncate_filename(unit.primary_path.name, 20),
-                font=("Consolas", 8),
+                font=(MONO_FONT, 8),
                 fg=tile_fg,
                 bg=tile_bg,
                 bd=0,
@@ -1733,7 +1736,7 @@ class SortirFotoApp(ctk.CTk):
             return
         target = self._active_output_dir / name
         if target.is_dir():
-            os.startfile(str(target))
+            open_in_file_manager(target)
         else:
             messagebox.showinfo("Folder Kosong", f"Folder belum tersedia: {target}")
 

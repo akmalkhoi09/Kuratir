@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import multiprocessing
 import os
 import sys
 import threading
@@ -60,6 +61,11 @@ def _init_worker_process() -> None:
             kernel32.SetPriorityClass.restype = wintypes.BOOL
             kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), _BELOW_NORMAL_PRIORITY_CLASS)
         except Exception:
+            pass
+    elif hasattr(os, "nice"):
+        try:
+            os.nice(10)
+        except OSError:
             pass
 
 
@@ -143,7 +149,11 @@ def run_sort_pipeline(
     for key in _SINGLE_THREAD_ENV:
         os.environ.setdefault(key, "1")
 
-    with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker_process) as pool:
+    with ProcessPoolExecutor(
+        max_workers=workers,
+        mp_context=multiprocessing.get_context("spawn"),
+        initializer=_init_worker_process,
+    ) as pool:
         future_to_idx = {
             pool.submit(
                 analyze_unit,

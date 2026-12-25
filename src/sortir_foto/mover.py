@@ -15,12 +15,12 @@ from sortir_foto.config import (
     MoveRecord,
     OUTPUT_FOLDERS,
     UndoSummary,
+    app_data_dir,
 )
 
 
 def default_state_file() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-    return base / "SortirFoto" / "last_session.json"
+    return app_data_dir() / "last_session.json"
 
 
 def ensure_output_folders(output_dir: Path) -> dict[str, Path]:

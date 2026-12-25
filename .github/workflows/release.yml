@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run tests
+        run: python -m pytest -v
+
+      - name: Download VC++ Redistributable
+        shell: pwsh
+        run: Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile "installer/vc_redist.x64.exe"
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = @(
+            (Get-Command ISCC -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "C:\Program Files (x86)\Inno Setup 6\ISCC.exe",
+            "C:\Program Files\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y
+          }
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File .\build_exe.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/installer/KuratirSetup-*.exe
+          if-no-files-found: error
+
+  build-ubuntu:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-tk libgl1 libglib2.0-0 xvfb desktop-file-utils
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: python3 -m pip install -r requirements.txt pyinstaller
+
+      - name: Run tests
+        run: xvfb-run -a python3 -m pytest -v
+
+      - name: Build Linux DEB and AppImage
+        run: bash installer/build_linux.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ubuntu-installers
+          path: |
+            dist/installer/kuratir_*_amd64.deb
+            dist/installer/Kuratir-*-x86_64.AppImage
+          if-no-files-found: error
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: python3 -m pip install -r requirements.txt pyinstaller
+
+      - name: Run tests
+        run: python3 -m pytest -v
+
+      - name: Build macOS DMG
+        run: bash installer/build_macos.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-installer
+          path: dist/installer/Kuratir-*-macOS-*.dmg
+          if-no-files-found: error
+
+  publish-release:
+    needs: [build-windows, build-ubuntu, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

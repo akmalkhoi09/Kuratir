@@ -313,6 +313,18 @@ def test_gui_smoke_responsive_live_preview_and_preview_window(
         win.undo_last_action()
         assert (tmp_path / "bagus" / "EVENT_0001.jpg").exists()
 
+        # Linux X11 mouse wheel events (<Button-4>/<Button-5>) zoom in/out
+        from types import SimpleNamespace
+        win._current_pil = Image.new("RGB", (800, 600), color=(40, 80, 120))
+        win.reset_zoom()
+        win._on_mouse_wheel(SimpleNamespace(num=4, delta=0, x=400, y=300))
+        assert win._zoom > 1.1
+        zoomed = win._zoom
+        win._on_mouse_wheel(SimpleNamespace(num=5, delta=0, x=400, y=300))
+        assert win._zoom < zoomed
+        win._on_mouse_wheel(SimpleNamespace(num=0, delta=0, x=400, y=300))
+        assert abs(win._zoom - 1.0) < 1e-4
+
         # Kuratir branding, version label & icon assets
         from sortir_foto import __version__
         from sortir_foto.config import resource_path
@@ -369,3 +381,61 @@ def test_gui_smoke_responsive_live_preview_and_preview_window(
         win._on_close()
     finally:
         app._on_close()
+
+
+def test_cross_platform_helpers_and_packaging_assets(tmp_path: Path, monkeypatch):
+    from sortir_foto import config as cfg_mod
+    from sortir_foto.scanner import scan_photos
+    from sortir_foto.theme import platform_fonts
+
+    fake_home = tmp_path / "home"
+    assert cfg_mod.app_data_dir("win32", {"LOCALAPPDATA": str(tmp_path / "local")}, fake_home) == (
+        tmp_path / "local" / "SortirFoto"
+    )
+    assert cfg_mod.app_data_dir("darwin", {}, fake_home) == (
+        fake_home / "Library" / "Application Support" / "Kuratir"
+    )
+    assert cfg_mod.app_data_dir("linux", {}, fake_home) == (
+        fake_home / ".local" / "share" / "kuratir"
+    )
+    assert cfg_mod.app_data_dir("linux", {"XDG_DATA_HOME": str(tmp_path / "xdg")}, fake_home) == (
+        tmp_path / "xdg" / "kuratir"
+    )
+
+    assert platform_fonts("win32") == ("Segoe UI", "Consolas")
+    assert platform_fonts("darwin") == ("Helvetica Neue", "Menlo")
+    assert platform_fonts("linux") == ("DejaVu Sans", "DejaVu Sans Mono")
+
+    calls: list[tuple[str, object]] = []
+    monkeypatch.setattr(cfg_mod.os, "startfile", lambda p: calls.append(("startfile", p)), raising=False)
+    monkeypatch.setattr(cfg_mod.subprocess, "Popen", lambda cmd: calls.append(("popen", cmd)))
+    target = tmp_path / "bagus"
+    cfg_mod.open_in_file_manager(target, platform="win32")
+    cfg_mod.open_in_file_manager(target, platform="darwin")
+    cfg_mod.open_in_file_manager(target, platform="linux")
+    assert calls == [
+        ("startfile", str(target)),
+        ("popen", ["open", str(target)]),
+        ("popen", ["xdg-open", str(target)]),
+    ]
+
+    # macOS AppleDouble dotfiles must be ignored during photo scan
+    (tmp_path / "IMG_0001.CR3").write_bytes(b"raw")
+    (tmp_path / "._IMG_0001.CR3").write_bytes(b"appledouble")
+    units = scan_photos(tmp_path, include_subfolders=False)
+    assert [u.primary_path.name for u in units] == ["IMG_0001.CR3"]
+
+    # Cross-platform icon & scripts exist with Unix LF line endings
+    repo_root = Path(__file__).resolve().parents[1]
+    icns_path = repo_root / "assets" / "kuratir_icon.icns"
+    assert icns_path.is_file()
+    with Image.open(icns_path) as im:
+        assert im.format == "ICNS"
+
+    for rel in (
+        "installer/build_linux.sh",
+        "installer/build_macos.sh",
+        ".github/workflows/release.yml",
+    ):
+        raw = (repo_root / rel).read_bytes()
+        assert b"\r\n" not in raw, f"{rel} must use LF line endings"

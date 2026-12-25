@@ -2,18 +2,16 @@ from __future__ import annotations
 
 import csv
 import json
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from sortir_foto.config import Category, OUTPUT_FOLDERS, PhotoUnit
+from sortir_foto.config import Category, OUTPUT_FOLDERS, PhotoUnit, app_data_dir
 from sortir_foto.mover import _resolve_unit_destinations, safe_move_file
 from sortir_foto.scanner import scan_photos
 
 
 def default_ui_state_file() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA", str(Path.home())))
-    return base / "SortirFoto" / "ui_state.json"
+    return app_data_dir() / "ui_state.json"
 
 
 def detect_sorted_root(folder: Path) -> Path | None:
