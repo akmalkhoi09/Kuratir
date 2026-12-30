@@ -172,11 +172,12 @@ def test_gui_smoke_responsive_live_preview_and_preview_window(
         assert app._gallery_category == "ragu"
         app._on_gallery_cat_change("Bagus")
 
-        # Theme toggle persists to ui_state.json
-        app._on_theme_change("Light")
-        assert load_ui_state(state_file)["appearance_mode"] == "Light"
+        # Fresh state defaults to Clearday Light mode; toggle persists to ui_state.json
+        assert app._appearance_mode == "Light"
         app._on_theme_change("Dark")
         assert load_ui_state(state_file)["appearance_mode"] == "Dark"
+        app._on_theme_change("Light")
+        assert load_ui_state(state_file)["appearance_mode"] == "Light"
 
         # Log toggle and clear
         assert app._log_visible is True
@@ -439,3 +440,14 @@ def test_cross_platform_helpers_and_packaging_assets(tmp_path: Path, monkeypatch
         raw = (repo_root / rel).read_bytes()
         assert b"\r\n" not in raw, f"{rel} must use LF line endings"
     assert (repo_root / ".github/workflows/release.yml").is_file()
+
+    # Clearday theme tokens (and local DESIGN.md check when present)
+    from sortir_foto.theme import ACCENT_PRIMARY, BG_APP
+
+    design_md_path = repo_root / "DESIGN.md"
+    if design_md_path.is_file():
+        design_md = design_md_path.read_text(encoding="utf-8")
+        assert design_md.startswith("---\nversion: alpha\nname: Clearday\n")
+        assert "https://foldline.co/license -->" in design_md
+    assert ACCENT_PRIMARY[0] == "#1257E3"
+    assert BG_APP[0] == "#FCFCFE"

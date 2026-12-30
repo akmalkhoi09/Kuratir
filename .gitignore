@@ -15,6 +15,8 @@ installer/*redist*.exe
 .superpowers/
 graphify-out/
 .agents/
+# Foldline DESIGN.md is local-only per license (do not publish or share)
+DESIGN.md
 
 # OS / Editor
 Thumbs.db

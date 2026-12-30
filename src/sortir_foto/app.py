@@ -118,8 +118,8 @@ class SortirFotoApp(ctk.CTk):
 
         self._ui_state_file: Path | None = ui_state_file
         saved_state = load_ui_state(self._ui_state_file)
-        saved_mode = saved_state.get("appearance_mode", "Dark")
-        self._appearance_mode: str = saved_mode if saved_mode in ("Dark", "Light") else "Dark"
+        saved_mode = saved_state.get("appearance_mode", "Light")
+        self._appearance_mode: str = saved_mode if saved_mode in ("Dark", "Light") else "Light"
         ctk.set_appearance_mode(self._appearance_mode)
         ctk.set_default_color_theme("blue")
 
@@ -231,7 +231,9 @@ class SortirFotoApp(ctk.CTk):
         bg_pair: tuple[str, str] = BG_CARD,
         **kwargs: object,
     ) -> tk.Label:
-        lbl = tk.Label(parent, text=text, font=font, bd=0, padx=0, pady=0, **kwargs)  # type: ignore[arg-type]
+        kwargs.setdefault("padx", 0)
+        kwargs.setdefault("pady", 0)
+        lbl = tk.Label(parent, text=text, font=font, bd=0, **kwargs)  # type: ignore[arg-type]
         self._tk_theme(lbl, fg=fg_pair, bg=bg_pair)
         return lbl
 
@@ -242,7 +244,7 @@ class SortirFotoApp(ctk.CTk):
             bg_color=BG_APP,
             border_width=1,
             border_color=BORDER_SUBTLE,
-            corner_radius=10,
+            corner_radius=16,
         )
 
     def _section_title(self, parent: tk.Misc, text: str) -> tk.Label:
@@ -301,8 +303,10 @@ class SortirFotoApp(ctk.CTk):
             title_row,
             text=f"v{__version__}",
             font=(MONO_FONT, 9),
-            fg_pair=TEXT_MUTED,
-            bg_pair=BG_CARD,
+            fg_pair=TEXT_SECONDARY,
+            bg_pair=BG_SUBTLE,
+            padx=6,
+            pady=1,
         )
         self.version_label.pack(side="left", padx=(8, 0), pady=(4, 0))
 
@@ -317,11 +321,11 @@ class SortirFotoApp(ctk.CTk):
         self.theme_var = ctk.StringVar(value=self._appearance_mode)
         self.theme_seg = ctk.CTkSegmentedButton(
             header,
-            values=["Dark", "Light"],
+            values=["Light", "Dark"],
             variable=self.theme_var,
             width=118,
             height=32,
-            corner_radius=8,
+            corner_radius=16,
             fg_color=BG_CONTROL,
             bg_color=BG_CARD,
             unselected_color=BG_CONTROL,
@@ -372,10 +376,10 @@ class SortirFotoApp(ctk.CTk):
             folder_frame,
             textvariable=self.source_var,
             height=36,
-            corner_radius=8,
+            corner_radius=12,
             fg_color=BG_INPUT,
             bg_color=BG_CARD,
-            border_color=BORDER_SUBTLE,
+            border_color=BORDER_STRONG,
             text_color=TEXT_PRIMARY,
             placeholder_text="Pilih folder lokal atau drive eksternal (SD Card / HDD)",
         )
@@ -386,13 +390,13 @@ class SortirFotoApp(ctk.CTk):
             text="Pilih Folder...",
             width=110,
             height=36,
-            corner_radius=8,
-            fg_color=BG_CONTROL,
+            corner_radius=18,
+            fg_color=BG_CARD,
             bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             border_width=1,
-            border_color=BORDER_SUBTLE,
+            border_color=BORDER_STRONG,
             cursor="hand2",
             command=self._pick_source,
         )
@@ -442,10 +446,10 @@ class SortirFotoApp(ctk.CTk):
             folder_frame,
             textvariable=self.output_var,
             height=36,
-            corner_radius=8,
+            corner_radius=12,
             fg_color=BG_INPUT,
             bg_color=BG_CARD,
-            border_color=BORDER_SUBTLE,
+            border_color=BORDER_STRONG,
             text_color=TEXT_PRIMARY,
             placeholder_text="Pilih folder tujuan khusus...",
             state="disabled",
@@ -457,13 +461,13 @@ class SortirFotoApp(ctk.CTk):
             text="Pilih...",
             width=110,
             height=36,
-            corner_radius=8,
-            fg_color=BG_CONTROL,
+            corner_radius=18,
+            fg_color=BG_CARD,
             bg_color=BG_CARD,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             border_width=1,
-            border_color=BORDER_SUBTLE,
+            border_color=BORDER_STRONG,
             cursor="hand2",
             command=self._pick_output,
             state="disabled",
@@ -567,7 +571,7 @@ class SortirFotoApp(ctk.CTk):
             text="Mulai Sortir",
             width=144,
             height=42,
-            corner_radius=8,
+            corner_radius=20,
             fg_color=ACCENT_PRIMARY,
             bg_color=BG_APP,
             hover_color=ACCENT_HOVER,
@@ -584,13 +588,13 @@ class SortirFotoApp(ctk.CTk):
             text="Batalkan",
             width=96,
             height=42,
-            corner_radius=8,
-            fg_color=BG_CONTROL,
+            corner_radius=20,
+            fg_color=BG_CARD,
             bg_color=BG_APP,
             hover_color=BG_CONTROL_HOVER,
             text_color=TEXT_PRIMARY,
             border_width=1,
-            border_color=BORDER_SUBTLE,
+            border_color=BORDER_STRONG,
             cursor="hand2",
             state="disabled",
             command=self._cancel_sort,
@@ -602,8 +606,8 @@ class SortirFotoApp(ctk.CTk):
             text="Undo Terakhir",
             width=126,
             height=42,
-            corner_radius=8,
-            fg_color="transparent",
+            corner_radius=20,
+            fg_color=BG_CARD,
             bg_color=BG_APP,
             hover_color=BG_CONTROL_HOVER,
             border_width=1,

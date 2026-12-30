@@ -24,6 +24,7 @@ from sortir_foto.reviewer import (
     undo_reassign,
 )
 from sortir_foto.theme import (
+    ACCENT_PRIMARY,
     DARKROOM_BG,
     DARKROOM_BORDER,
     DARKROOM_BORDER_STRONG,
@@ -343,7 +344,7 @@ class PreviewWindow(ctk.CTkToplevel):
             self._list_frame,
             bg=DARKROOM_CHROME,
             fg=DARKROOM_TEXT,
-            selectbackground="#B45309",
+            selectbackground=ACCENT_PRIMARY[0],
             selectforeground="#FFFFFF",
             borderwidth=0,
             highlightthickness=0,
@@ -508,7 +509,7 @@ class PreviewWindow(ctk.CTkToplevel):
                 text=f"[{key}] {_CAT_LABEL[cat]}",
                 width=112,
                 height=38,
-                corner_radius=8,
+                corner_radius=19,
                 fg_color=st["fg"],
                 hover_color=st["hover"],
                 text_color=st["text"],
@@ -935,7 +936,7 @@ class PreviewWindow(ctk.CTkToplevel):
                 cw // 2,
                 ch // 2 - 14,
                 text="Gagal memuat preview",
-                fill="#F87171",
+                fill="#FFE4E1",
                 font=(UI_FONT, 13, "bold"),
             )
             self.canvas.create_text(
