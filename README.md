@@ -8,7 +8,7 @@ Aplikasi desktop lintas platform (Windows, Ubuntu/Linux, dan macOS) untuk menyor
 
 ## Download & Instalasi (Tanpa Python)
 
-Unduh file installer sesuai sistem operasi dari halaman [GitHub Releases](https://github.com/akmalkhoi09/sortir-foto-event/releases/latest):
+Unduh file installer sesuai sistem operasi dari halaman [GitHub Releases](https://github.com/akmalkhoi09/Kuratir/releases/latest) (aplikasi juga mengecek pembaruan otomatis lewat tombol **Cek Update** di header):
 
 ### Windows (`.exe`)
 1. Unduh **`KuratirSetup-<versi>.exe`**.

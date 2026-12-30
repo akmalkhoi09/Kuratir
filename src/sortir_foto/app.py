@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
@@ -38,6 +39,12 @@ from sortir_foto.reviewer import (
     list_category_units,
     load_ui_state,
     save_ui_state,
+)
+from sortir_foto.updater import (
+    UpdateInfo,
+    check_for_update,
+    download_update_asset,
+    launch_installer,
 )
 from sortir_foto.theme import (
     ACCENT_HOVER,
@@ -112,7 +119,7 @@ def _ensure_tk_env() -> None:
 
 
 class SortirFotoApp(ctk.CTk):
-    def __init__(self, ui_state_file: Path | None = None) -> None:
+    def __init__(self, ui_state_file: Path | None = None, check_updates_on_start: bool = True) -> None:
         _ensure_tk_env()
         super().__init__()
 
@@ -174,6 +181,9 @@ class SortirFotoApp(ctk.CTk):
         self._log_visible: bool = True
         self._is_running: bool = False
         self._closed: bool = False
+        self._update_busy: bool = False
+        self._update_after_id: str | None = None
+        self._available_update: UpdateInfo | None = None
         self._preview_win: PreviewWindow | None = None
         self._result_cards: dict[Category, dict[str, object]] = {}
         self._brand_icon: ImageTk.PhotoImage | None = None
@@ -188,6 +198,8 @@ class SortirFotoApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         # Re-apply after CTk's delayed default icon call (after(200, ...))
         self.after(250, lambda: None if self._closed else apply_window_icon(self))
+        if check_updates_on_start:
+            self._update_after_id = self.after(2000, lambda: self._start_update_check(manual=False))
         self.after(100, self._poll_queue)
 
     def _mode_color(self, pair: tuple[str, str]) -> str:
@@ -318,9 +330,30 @@ class SortirFotoApp(ctk.CTk):
             bg_pair=BG_CARD,
         ).pack(anchor="w", pady=(1, 0))
 
+        header_actions = self._tk_frame(header, BG_CARD)
+        header_actions.grid(row=0, column=1, padx=20, pady=12, sticky="e")
+
+        self.update_btn = ctk.CTkButton(
+            header_actions,
+            text="Cek Update",
+            width=104,
+            height=32,
+            corner_radius=16,
+            fg_color=BG_CARD,
+            bg_color=BG_CARD,
+            hover_color=BG_CONTROL_HOVER,
+            text_color=TEXT_PRIMARY,
+            border_width=1,
+            border_color=BORDER_STRONG,
+            font=ctk.CTkFont(family=UI_FONT, size=11, weight="bold"),
+            cursor="hand2",
+            command=lambda: self._start_update_check(manual=True),
+        )
+        self.update_btn.pack(side="left", padx=(0, 8))
+
         self.theme_var = ctk.StringVar(value=self._appearance_mode)
         self.theme_seg = ctk.CTkSegmentedButton(
-            header,
+            header_actions,
             values=["Light", "Dark"],
             variable=self.theme_var,
             width=118,
@@ -335,7 +368,7 @@ class SortirFotoApp(ctk.CTk):
             text_color=TEXT_PRIMARY,
             command=self._on_theme_change,
         )
-        self.theme_seg.grid(row=0, column=1, padx=20, pady=12, sticky="e")
+        self.theme_seg.pack(side="left")
 
         # Pure native body container: zero nested Canvas HWNDs during Maximize/Restore
         self._body = self._tk_frame(self, BG_APP)
@@ -1865,6 +1898,17 @@ class SortirFotoApp(ctk.CTk):
                     self._handle_done(payload)  # type: ignore[arg-type]
                 elif kind == "undo_done":
                     self._handle_undo_done(payload)  # type: ignore[arg-type]
+                elif kind == "update_checked":
+                    manual, info, err = payload  # type: ignore[misc]
+                    self._handle_update_checked(manual, info, err)
+                elif kind == "update_progress":
+                    done, total = payload  # type: ignore[misc]
+                    self._handle_update_progress(done, total)
+                elif kind == "update_downloaded":
+                    info, path = payload  # type: ignore[misc]
+                    self._handle_update_downloaded(info, path)
+                elif kind == "update_download_error":
+                    self._handle_update_download_error(str(payload))
                 elif kind == "error":
                     self._log(f"ERROR: {payload}")
                     self.phase_label.configure(text="Terjadi kesalahan")
@@ -1958,13 +2002,151 @@ class SortirFotoApp(ctk.CTk):
             self._log(f"Peringatan Undo: {err}")
         messagebox.showinfo("Undo Selesai", msg)
 
+    def _start_update_check(self, manual: bool = True) -> None:
+        if self._closed or self._update_busy:
+            return
+        self._update_busy = True
+        if manual:
+            self.update_btn.configure(text="Mengecek...", state="disabled")
+
+        def _worker() -> None:
+            try:
+                info = check_for_update(__version__)
+                self._queue.put(("update_checked", (manual, info, None)))
+            except Exception as exc:
+                self._queue.put(("update_checked", (manual, None, str(exc))))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _restore_update_button(self) -> None:
+        if self._available_update is not None and self._available_update.is_newer:
+            self.update_btn.configure(
+                text=f"Update v{self._available_update.latest_version}",
+                fg_color=SEG_SELECTED,
+                state="normal",
+            )
+        else:
+            self.update_btn.configure(text="Cek Update", fg_color=BG_CARD, state="normal")
+
+    def _handle_update_checked(self, manual: bool, info: UpdateInfo | None, err: str | None) -> None:
+        self._update_busy = False
+        if err is not None or info is None:
+            self._restore_update_button()
+            if manual:
+                msg = f"Gagal mengecek pembaruan dari GitHub:\n{err or 'Respon tidak valid.'}"
+                self._log(f"Update: {err or 'Respon tidak valid.'}")
+                messagebox.showwarning("Cek Pembaruan", msg)
+            return
+
+        if not info.is_newer:
+            self._available_update = None
+            self._restore_update_button()
+            if manual:
+                messagebox.showinfo("Sudah Terbaru", f"Kuratir v{info.current_version} sudah versi terbaru.")
+            return
+
+        self._available_update = info
+        self._restore_update_button()
+        self._log(f"Pembaruan tersedia: Kuratir v{info.latest_version} (saat ini v{info.current_version}).")
+
+        if info.asset_url and info.asset_name:
+            size_note = f" ({info.asset_size / (1024 * 1024):.1f} MB)" if info.asset_size > 0 else ""
+            prompt = (
+                f"Kuratir v{info.latest_version} tersedia (saat ini v{info.current_version}).\n\n"
+                f"Unduh {info.asset_name}{size_note} dan pasang sekarang?"
+            )
+            if messagebox.askyesno("Pembaruan Tersedia", prompt):
+                self._start_update_download(info)
+        else:
+            prompt = (
+                f"Kuratir v{info.latest_version} tersedia (saat ini v{info.current_version}).\n\n"
+                "Installer otomatis untuk sistem operasi ini tidak ditemukan. Buka halaman GitHub Releases?"
+            )
+            if messagebox.askyesno("Pembaruan Tersedia", prompt):
+                webbrowser.open(info.html_url)
+
+    def _start_update_download(self, info: UpdateInfo) -> None:
+        if self._closed or self._update_busy or not info.asset_url or not info.asset_name:
+            return
+        if self._is_running:
+            messagebox.showwarning(
+                "Sedang Memproses",
+                "Selesaikan atau batalkan proses sortir terlebih dahulu sebelum memasang pembaruan.",
+            )
+            return
+
+        self._update_busy = True
+        self.update_btn.configure(text="Mengunduh...", state="disabled")
+        self.progress_bar.set(0)
+        self.phase_label.configure(text=f"Mengunduh Kuratir v{info.latest_version}...")
+        self._log(f"Mengunduh pembaruan: {info.asset_name}")
+
+        url = info.asset_url
+        name = info.asset_name
+        last_emit = [0.0]
+
+        def _on_progress(done: int, total: int) -> None:
+            now = time.perf_counter()
+            if (total > 0 and done >= total) or (now - last_emit[0] >= 0.1):
+                last_emit[0] = now
+                self._queue.put(("update_progress", (done, total)))
+
+        def _worker() -> None:
+            try:
+                path = download_update_asset(url, name, on_progress=_on_progress)
+                self._queue.put(("update_downloaded", (info, path)))
+            except Exception as exc:
+                self._queue.put(("update_download_error", str(exc)))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_update_progress(self, done: int, total: int) -> None:
+        done_mb = done / (1024 * 1024)
+        if total > 0:
+            frac = min(1.0, max(0.0, done / total))
+            self.progress_bar.set(frac)
+            pct = int(round(frac * 100))
+            total_mb = total / (1024 * 1024)
+            self.phase_label.configure(text=f"Mengunduh pembaruan... {pct}% ({done_mb:.1f} / {total_mb:.1f} MB)")
+        else:
+            self.phase_label.configure(text=f"Mengunduh pembaruan... ({done_mb:.1f} MB)")
+
+    def _handle_update_downloaded(self, info: UpdateInfo, path: Path) -> None:
+        self._update_busy = False
+        self._restore_update_button()
+        self.progress_bar.set(1.0)
+        self.phase_label.configure(text=f"Unduhan v{info.latest_version} selesai.")
+        self._log(f"Installer diunduh ke: {path}")
+        try:
+            should_exit = launch_installer(path)
+        except Exception as exc:
+            messagebox.showerror(
+                "Gagal Membuka Installer",
+                f"Installer berhasil diunduh ke:\n{path}\n\nNamun gagal dibuka otomatis: {exc}",
+            )
+            return
+        if should_exit:
+            self._on_close()
+        else:
+            messagebox.showinfo(
+                "Unduhan Selesai",
+                f"Installer Kuratir v{info.latest_version} tersimpan di:\n{path}\n\nSilakan lanjutkan pemasangan.",
+            )
+
+    def _handle_update_download_error(self, err: str) -> None:
+        self._update_busy = False
+        self._restore_update_button()
+        self.phase_label.configure(text="Gagal mengunduh pembaruan.")
+        self._log(f"Gagal mengunduh pembaruan: {err}")
+        messagebox.showerror("Gagal Mengunduh", f"Tidak bisa mengunduh pembaruan:\n{err}")
+
     def _on_close(self) -> None:
         if self._closed:
             return
         self._closed = True
         self._thumb_session += 1
         self._gallery_session += 1
-        for after_id in (self._detect_after_id, self._resize_after_id, self._thumb_flush_after_id):
+        for after_id in (self._detect_after_id, self._resize_after_id, self._thumb_flush_after_id, self._update_after_id):
             if after_id is not None:
                 try:
                     self.after_cancel(after_id)

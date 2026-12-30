@@ -118,7 +118,7 @@ def test_gui_smoke_responsive_live_preview_and_preview_window(
         burst_photos.append(p)
 
     state_file = tmp_path / "ui_state.json"
-    app = app_mod.SortirFotoApp(ui_state_file=state_file)
+    app = app_mod.SortirFotoApp(ui_state_file=state_file, check_updates_on_start=False)
     try:
         app.withdraw()
         app.update_idletasks()
@@ -335,7 +335,22 @@ def test_gui_smoke_responsive_live_preview_and_preview_window(
         assert "Kuratir" in app.title()
         assert f"v{__version__}" in app.title()
         assert app.version_label.cget("text") == f"v{__version__}"
+        assert app.update_btn.cget("text") == "Cek Update"
         assert "Kuratir" in win.title()
+
+        from sortir_foto.updater import UpdateInfo
+        monkeypatch.setattr(app_mod.messagebox, "askyesno", lambda *_a, **_kw: False)
+        newer = UpdateInfo(
+            current_version=__version__,
+            latest_version="1.2.0",
+            is_newer=True,
+            html_url="https://github.com/akmalkhoi09/Kuratir/releases/latest",
+            asset_name="KuratirSetup-1.2.0.exe",
+            asset_url="https://github.com/akmalkhoi09/Kuratir/releases/download/v1.2.0/KuratirSetup-1.2.0.exe",
+            asset_size=1024 * 1024,
+        )
+        app._handle_update_checked(manual=True, info=newer, err=None)
+        assert app.update_btn.cget("text") == "Update v1.2.0"
         ico_path = resource_path("assets/kuratir_icon.ico")
         png_path = resource_path("assets/kuratir_icon.png")
         assert ico_path.is_file() and png_path.is_file()
